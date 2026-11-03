@@ -83,6 +83,57 @@ function removeSourceCitations(content) {
     ).trim();
 }
 
+/*
+ * Shared assistant-message renderer.
+ * Preserve explicit line breaks in Maximo records (tools, work orders,
+ * assets, contracts, locations, counts, etc.) in live replies and history.
+ */
+function normalizeAssistantLineBreaks(content) {
+    let text = String(content ?? "")
+        .replace(/\r\n?/g, "\n")
+        // Some backend paths can send escaped newline characters instead of
+        // actual newlines. Convert those before rendering.
+        .replace(/\\n/g, "\n");
+
+    // If a Maximo record arrives as one long line, restore line breaks before
+    // common field labels. Normal conversational paragraphs are left alone.
+    const looksLikeMaximoRecord =
+        /\b(?:Tool\s+\S+|Work Order\s*:?|Asset\s*:?|Contract\s*:?|Location\s*:?)\b/i.test(text) &&
+        /\b(?:Description:|Status:|Site:|Location:|Item type:|Priority:|Available in \d+ places:)/i.test(text);
+
+    if (looksLikeMaximoRecord) {
+        text = text
+            .replace(/\s+(?=(?:Description|Item type|Status|Priority|Site|Location|Asset|Work Order|Contract|Vendor|Company|Start Date|End Date|Total Cost):)/gi, "\n")
+            .replace(/\s+(?=Available in \d+ places:)/gi, "\n")
+            .replace(/\s+(?=-\s+Site\b)/gi, "\n")
+            .replace(/([^\n])\s+(?=Tool\s+\S+\s+Description:)/gi, "$1\n\n");
+    }
+
+    return text;
+}
+
+function renderAssistantContent(content) {
+    const cleanContent = normalizeAssistantLineBreaks(
+        removeSourceCitations(String(content ?? ""))
+    );
+
+    if (typeof marked !== "undefined") {
+        let html = marked.parse(cleanContent, {
+            breaks: true,
+            gfm: true
+        });
+
+        html = html.replace(
+            /<a\s+(?![^>]*\btarget=)/gi,
+            '<a target="_blank" rel="noopener noreferrer" '
+        );
+
+        return html;
+    }
+
+    return escapeHtml(cleanContent).replace(/\n/g, "<br>");
+}
+
 function triggerDownloadUrl(url) {
     if (!url) {
         return;
@@ -444,6 +495,16 @@ async function sendMessage() {
 
         const updateAnswer = (isFinal = false) => {
 
+            function formatMaximoAnswer(text) {
+                return text
+                    .replace(
+                        /\s+(Description|Item type|Status|Site|Location|Priority|Work Order|Asset|Contract):\s*/gi,
+                        "\n\n**$1:** "
+                    )
+                    .replace(/^Tool\s+([A-Z0-9_-]+)\s+/gim, "**Tool:** $1\n\n")
+                    .trim();
+            }
+
             const visibleAnswer =
                 removeSourceCitations(answer);
 
@@ -477,26 +538,12 @@ async function sendMessage() {
                 return;
             }
 
-            let renderedHtml =
-                escapeHtml(visibleAnswer);
-
-            if (
-                typeof marked !==
-                "undefined"
-            ) {
-
-                renderedHtml =
-                    marked.parse(visibleAnswer);
-                renderedHtml =
-                    renderedHtml.replace(
-                        /<a\s+/gi,
-                        '<a target="_blank" rel="noopener noreferrer" '
-                    );
-            }
+            const renderedHtml =
+                renderAssistantContent(formatMaximoAnswer(visibleAnswer));
 
             if (answerElement) {
-                answerElement.innerHTML =
-                    renderedHtml;
+                answerElement.style.whiteSpace = "pre-wrap";
+                answerElement.innerHTML = renderedHtml;
             }
         };
 
@@ -759,28 +806,12 @@ async function loadChat(
 
         messages.forEach(msg => {
 
-            let content =
-                escapeHtml(
-                    removeSourceCitations(msg.content)
-                );
+            let content = escapeHtml(
+                removeSourceCitations(msg.content)
+            );
 
-            if (
-                msg.role ===
-                "assistant"
-            ) {
-
-                if (
-                    typeof marked !==
-                    "undefined"
-                ) {
-
-                    content =
-                        marked.parse(
-                                removeSourceCitations(msg.content)
-                        );
-
-                }
-
+            if (msg.role === "assistant") {
+                content = renderAssistantContent(msg.content);
             }
 
             chatWindow.innerHTML += `

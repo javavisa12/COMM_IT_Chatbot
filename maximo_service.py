@@ -3,10 +3,11 @@ import re
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-
+import json
 import requests
 import urllib3
 from dotenv import load_dotenv
+from collections import Counter
 
 
 # ---------------------------------------------------------------------------
@@ -51,7 +52,7 @@ HEADERS = {
 DEFAULT_SELECTS = {
     "MXAPIWO": (
         "wonum,description,status,"
-        "assetnum,location,wopriority,worktype"
+        "assetnum,location,siteid,wopriority,worktype"
     ),
     "MXAPIASSET": (
         "assetnum,description,status,"
@@ -63,12 +64,14 @@ DEFAULT_SELECTS = {
     ),
     "MXAPIITEM": (
         "itemnum,description,status,"
-        "itemtype,commodity"
+        "itemtype,commodity,itemsetid"
     ),
+
     "MXAPICONTRACT": (
-        "contractnum,description,status,"
-        "vendor,startdate,enddate"
-    ),
+        "contractnum,contracttype,"
+        "description,status,vendor"
+   ),
+
     "MXAPIPO": (
         "ponum,description,status,"
         "vendor,orderdate,requireddate"
@@ -125,6 +128,8 @@ def _validate_select(select):
         )
         for field in selected_fields
     ):
+        print("VALIDATING SELECT:")
+        print(select)
         raise ValueError("Maximo select contains an invalid field")
 
 
@@ -165,6 +170,7 @@ def get_object(
     page_number=None,
     select=None,
     order_by=None,
+    extra_params=None
 ):
     """
     Fetch records from a Maximo OSLC object.
@@ -277,6 +283,8 @@ def get_object(
     # -----------------------------------------------------------------------
     # Execute request
     # -----------------------------------------------------------------------
+    if extra_params:
+        params.update(extra_params)
 
     started_at = time.perf_counter()
 
@@ -360,7 +368,7 @@ def change_tool_status(
     }
 
     if itemnum:
-        return update_tool(itemnum, payload)
+        return change_tool_status(itemnum, payload)
 
     raise ValueError(
         "Bulk update implementation required"
@@ -370,98 +378,25 @@ def change_tool_status(
 # ---------------------------------------------------------------------------
 
 def get_object_count(object_name, where=None):
-    """
-    Count every matching Maximo record by following pagination metadata.
+    # Ask Maximo for the total directly; fall back to a correct page walk.
+    result = get_object(object_name=object_name, page_size=1, where=where,
+                        page_number=1, extra_params={"collectioncount": 1})
+    info = result.get("responseInfo") or result.get("responseinfo") or {}
+    total = info.get("totalCount") or info.get("totalcount")
+    if total is not None:
+        return int(total)
 
-    Args:
-        object_name: Maximo API object name.
-        where: Optional Maximo OSLC where clause.
-
-    Returns:
-        Total number of matching records.
-    """
-
-    total = 0
-    page_number = 1
-
+    # Fallback: same page size on every page, so nothing is skipped.
+    total, page = 0, 1
     while True:
-        result = get_object(
-            object_name=object_name,
-            page_size=MAX_PAGE_SIZE,
-            where=where,
-            page_number=page_number,
-        )
-          
-        members = result.get("member", [])
-
-        total += len(members)
-
-        response_info = (
-            result.get("responseInfo")
-            or result.get("responseinfo")
-            or {}
-        )
-
-        next_page = (
-            response_info.get("nextPage")
-            or response_info.get("nextpage")
-        )
-
-        # No next page means we are finished.
-        if not next_page:
+        result = get_object(object_name=object_name, page_size=MAX_PAGE_SIZE,
+                            where=where, page_number=page,
+                            select="wonum" if object_name == "MXAPIWO" else None)
+        total += len(result.get("member", []))
+        info = result.get("responseInfo") or result.get("responseinfo") or {}
+        if not (info.get("nextPage") or info.get("nextpage")):
             return total
-
-        # Prevent an infinite loop if Maximo returns
-        # a next-page link with no records.
-        if not members:
-            raise RuntimeError(
-                "Maximo returned an empty page "
-                "with a next-page link"
-            )
-
-        # Maximo may return either:
-        #   {"href": "..."}
-        # or directly:
-        #   "https://..."
-        next_href = (
-            next_page.get("href")
-            if isinstance(next_page, dict)
-            else next_page
-        )
-
-        if not isinstance(next_href, str):
-            raise RuntimeError(
-                "Maximo returned an invalid next-page link"
-            )
-
-        # Extract pageno from the next-page URL.
-        query = parse_qs(
-            urlsplit(next_href).query
-        )
-
-        next_page_number = query.get(
-            "pageno",
-            [page_number + 1]
-        )[0]
-
-        try:
-            next_page_number = int(next_page_number)
-
-        except (TypeError, ValueError) as error:
-            raise RuntimeError(
-                "Maximo returned an invalid "
-                "next-page number"
-            ) from error
-
-        if next_page_number <= page_number:
-            raise RuntimeError(
-                "Maximo returned a non-advancing "
-                "next-page link"
-            )
-
-        page_number = next_page_number
-
-
+        page += 1
 # ---------------------------------------------------------------------------
 # Fetch one record
 # ---------------------------------------------------------------------------
@@ -640,69 +575,230 @@ def get_master_pm(pmnum, select=None):
         select=select,
     )
 
+
+
 def create_work_order(
     description: str,
     siteid: str,
     location: str | None = None,
     assetnum: str | None = None,
-    worktype: str = "CM"
+    worktype: str = "CM",
+    wopriority: str = "3"
 ):
+    """Create a work order in Maximo and return its WO number."""
+
+    if not API_KEY:
+        raise MaximoConfigurationError(
+            "Set MAXIMO_API_KEY in the project .env file"
+        )
+
+    if not description or not description.strip():
+        raise ValueError("Work order description is required")
+
+    if not siteid or not siteid.strip():
+        raise ValueError("Site ID is required")
+
+    try:
+        priority = int(wopriority)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            "Work order priority must be an integer"
+        ) from error
+
+    if priority not in (0, 1, 2, 3, 4, 5):
+        raise ValueError("Invalid work order priority")
+
     url = f"{BASE_URL}/api/os/MXAPIWO"
 
     payload = {
-        "description": description,
-        "siteid": siteid,
-        "worktype": worktype
+        "description": description.strip(),
+        "siteid": siteid.strip(),
+        "worktype": worktype,
+        "wopriority": priority,
     }
 
     if location:
-        payload["location"] = location
+        payload["location"] = location.strip()
 
     if assetnum:
-        payload["assetnum"] = assetnum
+        payload["assetnum"] = assetnum.strip()
+
+    print("[Maximo] Creating work order")
+    print("[Maximo] Site:", siteid)
+    print("[Maximo] Payload:", json.dumps(payload, indent=2))
 
     response = requests.post(
         url,
         headers={
             **HEADERS,
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         },
+        params={"lean": "1"},
         json=payload,
         verify=False,
-        timeout=30
+        timeout=30,
     )
 
-    response.raise_for_status()
+    print("[Maximo] HTTP status:", response.status_code)
+    print("[Maximo] Response body:", response.text)
+    print("========== CREATE WO DEBUG ==========")
+    print("STATUS:", response.status_code)
+    print("TEXT:", repr(response.text))
+    print("HEADERS:")
 
-    return response.json()
+    for k, v in response.headers.items():
+        print(f"{k}: {v}")
+
+    print("=====================================")
+
+    if not response.ok:
+        raise requests.HTTPError(
+            f"Failed to create work order. "
+            f"HTTP {response.status_code}: {response.text}",
+            response=response,
+        )
+
+    # First, check whether Maximo returned the created record.
+    try:
+        result = response.json() if response.text.strip() else {}
+    except ValueError:
+        result = {"raw_response": response.text}
+
+    # Get the newly created WO
+    wonum = None
+
+    try:
+        latest = get_object(
+        "MXAPIWO",
+        where=(
+            f'description="{description.strip()}" '
+            f'and siteid="{siteid.strip()}"'
+        ),
+        page_size=1
+    )
+
+        members = latest.get("member", [])
+
+        if members:
+            wonum = members[0].get("wonum")
+
+    except Exception as e:
+        print("Could not retrieve WO number:", e)
+
+    return {
+        "success": True,
+        "status": response.status_code,
+        "message": "Work order created successfully",
+        "wonum": wonum
+    }
+
 
 def update_work_order(
     wonum: str,
+    siteid: str,
     fields: dict
-):
-    url = (
-        f"{BASE_URL}/api/os/MXAPIWO"
-        f'?oslc.where=wonum="{wonum}"'
-    )
+  ):
+    """Update fields on an existing work order."""
 
-    response = requests.patch(
+    if not API_KEY:
+        raise MaximoConfigurationError(
+            "Set MAXIMO_API_KEY in the project .env file"
+        )
+
+    _validate_identifier(wonum)
+
+    if not siteid or not siteid.strip():
+        raise ValueError("Site ID is required")
+
+    if not isinstance(fields, dict) or not fields:
+        raise ValueError(
+            "Update fields must be a non-empty dictionary"
+        )
+
+    url = f"{BASE_URL}/api/os/MXAPIWO"
+
+    payload = {
+        **fields,
+        "siteid": siteid
+    }
+
+    print("========== UPDATE WO DEBUG ==========")
+    print("WO:", wonum)
+    print("SITE:", siteid)
+    print("PAYLOAD:", json.dumps(payload, indent=2))
+    print("=====================================")
+
+    response = requests.post(
         url,
         headers={
             **HEADERS,
             "Content-Type": "application/json",
-            "x-method-override": "PATCH"
         },
-        json=fields,
+        params={
+            "lean": "1",
+            "oslc.where": (
+                f'wonum="{wonum}" '
+                f'and siteid="{siteid}"'
+            ),
+        },
+        json=payload,
         verify=False,
-        timeout=30
+        timeout=30,
     )
 
-    response.raise_for_status()
+    print("UPDATE STATUS:", response.status_code)
+    print("UPDATE RESPONSE:", response.text)
+
+    if not response.ok:
+        raise requests.HTTPError(
+            f"Failed to update work order {wonum}. "
+            f"HTTP {response.status_code}: {response.text}",
+            response=response,
+        )
+
+    try:
+        result = (
+            response.json()
+            if response.text.strip()
+            else {}
+        )
+    except ValueError:
+        result = {
+            "raw_response": response.text
+        }
 
     return {
         "success": True,
-        "wonum": wonum
+        "wonum": wonum,
+        "siteid": siteid,
+        "message": "Work order updated successfully",
+        "status": response.status_code,
+        "result": result,
     }
+
+def build_counts(records, field):
+    counter = Counter()
+
+    for record in records:
+        value = record.get(field)
+
+        if value:
+            counter[str(value)] += 1
+
+    return dict(counter)
+
+def change_work_order_status(
+    wonum: str,
+    status: str
+):
+    return update_work_order(
+        wonum=wonum,
+        siteid="BEDFORD",
+        fields={
+            "status": status
+        }
+    )
+
 
 def add_work_log(
     wonum: str,
@@ -739,3 +835,312 @@ def add_work_log(
         "success": True
     }
 
+
+
+# ---------------------------------------------------------------------------
+# Generic create helper (used by asset / tool / contract / PM)
+# ---------------------------------------------------------------------------
+
+def _clean(value):
+    """Strip strings; return None for empty values."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+    return value
+
+
+def create_record(object_name, payload, id_field=None):
+    """
+    POST a new record to a Maximo object structure.
+
+    Args:
+        object_name: e.g. MXAPIASSET
+        payload: dict of fields to create the record with
+        id_field: optional key field (e.g. "assetnum") used to re-read the
+                  record if Maximo does not return it in the POST response.
+
+    Returns:
+        dict with success flag, HTTP status, Location header and the
+        created record (when it could be read back).
+    """
+
+    if object_name not in MAXIMO_OBJECTS:
+        raise ValueError(f"Unknown Maximo object: {object_name}")
+
+    if not API_KEY:
+        raise MaximoConfigurationError(
+            "Set MAXIMO_API_KEY in the project .env file"
+        )
+
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("Create payload must be a non-empty dictionary")
+
+    url = f"{BASE_URL}/api/os/{object_name}"
+
+    print(f"[Maximo] CREATE {object_name}")
+    print("[Maximo] Payload:", json.dumps(payload, indent=2))
+
+    response = requests.post(
+        url,
+        headers={**HEADERS, "Content-Type": "application/json"},
+        params={"lean": "1"},
+        json=payload,
+        verify=False,
+        timeout=30,
+    )
+
+    print("[Maximo] HTTP status:", response.status_code)
+    print("[Maximo] Response body:", repr(response.text))
+
+    if not response.ok:
+        raise requests.HTTPError(
+            f"Failed to create {object_name}. "
+            f"HTTP {response.status_code}: {response.text}",
+            response=response,
+        )
+
+    # Maximo (lean=1) normally answers 201 with an EMPTY body and a
+    # Location header pointing at the new record.
+    location = response.headers.get("Location")
+    record = None
+
+    # 1) Body, if Maximo sent one
+    if response.text.strip():
+        try:
+            record = response.json()
+        except ValueError:
+            record = {"raw_response": response.text}
+
+    # 2) Follow the Location header
+    if not record and location:
+        try:
+            read_back = requests.get(
+                location,
+                headers=HEADERS,
+                params={"lean": "1"},
+                verify=False,
+                timeout=30,
+            )
+            if read_back.ok and read_back.text.strip():
+                record = read_back.json()
+        except Exception as error:
+            print("[Maximo] Could not follow Location header:", error)
+
+    # 3) Look it up by its key field
+    if not record and id_field and payload.get(id_field):
+        try:
+            found = get_record(object_name, id_field, str(payload[id_field]))
+            members = found.get("member", [])
+            if members:
+                record = members[0]
+        except Exception as error:
+            print("[Maximo] Could not look up created record:", error)
+
+    return {
+        "success": True,
+        "object": object_name,
+        "status": response.status_code,
+        "location": location,
+        "record": record,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Asset
+# ---------------------------------------------------------------------------
+
+def create_asset(
+    description: str,
+    siteid: str,
+    location: str | None = None,
+    assetnum: str | None = None,
+    parent: str | None = None,
+):
+    """Create a new asset (MXAPIASSET)."""
+
+    description = _clean(description)
+    siteid = _clean(siteid)
+
+    if not description:
+        raise ValueError("Asset description is required")
+    if not siteid:
+        raise ValueError("Site ID is required")
+
+    payload = {"description": description, "siteid": siteid}
+
+    for key, value in (
+        ("assetnum", assetnum),
+        ("location", location),
+        ("parent", parent),
+    ):
+        value = _clean(value)
+        if value:
+            payload[key] = value
+
+    result = create_record("MXAPIASSET", payload, id_field="assetnum")
+    result["message"] = "Asset created successfully"
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Tool (item master of type TOOL, optionally stocked in a storeroom)
+# ---------------------------------------------------------------------------
+
+def create_tool(
+    itemnum: str,
+    description: str,
+    itemsetid: str,
+    siteid: str | None = None,
+    location: str | None = None,
+):
+    """
+    Create a new tool.
+
+    Always creates the tool item (MXAPITOOLITEM, itemtype TOOL).
+    If siteid AND location (storeroom) are given, it also stocks the tool
+    in that storeroom (MXAPITOOLINV).
+    """
+
+    itemnum = _clean(itemnum)
+    description = _clean(description)
+
+    if not itemnum:
+        raise ValueError("Tool item number is required")
+    _validate_identifier(itemnum)
+
+    if not description:
+        raise ValueError("Tool description is required")
+
+    item_payload = {
+        "itemnum": itemnum,
+        "description": description,
+        "itemtype": "TOOL",
+        "itemsetid": itemsetid,
+    }
+
+    result = create_record("MXAPITOOLITEM", item_payload, id_field="itemnum")
+    result["message"] = "Tool created successfully"
+
+    siteid = _clean(siteid)
+    location = _clean(location)
+
+    if siteid and location:
+        inv = create_record(
+            "MXAPITOOLINV",
+            {"itemnum": itemnum, "siteid": siteid, "location": location},
+            id_field="itemnum",
+        )
+        result["inventory"] = inv
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Contract
+# ---------------------------------------------------------------------------
+
+def create_contract(
+    contractnum: str,
+    description: str,
+    contracttype: str = "PURCHASE",
+    vendor: str | None = None,
+    orgid: str | None = None,
+    startdate: str | None = None,
+    enddate: str | None = None,
+):
+    """
+    Create a new contract (MXAPICONTRACT).
+
+    contracttype examples: PURCHASE, LEASE, LABOR, WARRANTY, PRICE, SERVICE.
+    Dates must be ISO format, e.g. 2026-11-01T00:00:00+08:00
+    """
+
+    contractnum = _clean(contractnum)
+    description = _clean(description)
+
+    if not contractnum:
+        raise ValueError("Contract number is required")
+    _validate_identifier(contractnum)
+
+    if not description:
+        raise ValueError("Contract description is required")
+
+    payload = {
+        "contractnum": contractnum,
+        "revisionnum": 0,
+        "description": description,
+        "contracttype": (_clean(contracttype) or "PURCHASE").upper(),
+    }
+
+    for key, value in (
+        ("vendor", vendor),
+        ("orgid", orgid),
+        ("startdate", startdate),
+        ("enddate", enddate),
+    ):
+        value = _clean(value)
+        if value:
+            payload[key] = value
+
+    result = create_record("MXAPICONTRACT", payload, id_field="contractnum")
+    result["message"] = "Contract created successfully"
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Preventive Maintenance (PM)
+# ---------------------------------------------------------------------------
+
+def create_pm(
+    description: str,
+    siteid: str,
+    assetnum: str | None = None,
+    location: str | None = None,
+    frequency: int | None = None,
+    frequnit: str | None = None,
+    pmnum: str | None = None,
+    jpnum: str | None = None,
+):
+    """
+    Create a new PM (MXAPIPM).
+
+    frequency + frequnit make it a time-based PM, e.g. 30 + DAYS
+    (frequnit values: DAYS, WEEKS, MONTHS, YEARS).
+    """
+
+    description = _clean(description)
+    siteid = _clean(siteid)
+
+    if not description:
+        raise ValueError("PM description is required")
+    if not siteid:
+        raise ValueError("Site ID is required")
+
+    payload = {"description": description, "siteid": siteid}
+
+    for key, value in (
+        ("pmnum", pmnum),
+        ("assetnum", assetnum),
+        ("location", location),
+        ("jpnum", jpnum),
+    ):
+        value = _clean(value)
+        if value:
+            payload[key] = value
+
+    if frequency is not None:
+        try:
+            payload["frequency"] = int(frequency)
+        except (TypeError, ValueError) as error:
+            raise ValueError("PM frequency must be an integer") from error
+
+        unit = _clean(frequnit)
+        if not unit:
+            raise ValueError("PM frequency unit is required with frequency")
+        payload["frequnit"] = unit.upper()
+
+    result = create_record("MXAPIPM", payload, id_field="pmnum")
+    result["message"] = "PM created successfully"
+    return result

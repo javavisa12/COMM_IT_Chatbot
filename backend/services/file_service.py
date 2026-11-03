@@ -39,13 +39,13 @@ MAXIMO_HEADERLESS_CSV_LABELS = [
 ]
 
 STATUS_ALIASES = {
-    "approved": {"approved", "appr"},
-    "not approved": {"not approved", "nappr"},
-    "revised": {"revised", "revisd"},
-    "waiting approval": {"waiting approval", "waiting for approval", "wappr"},
-    "waiting materials": {"waiting materials", "wmatl"},
-    "waiting to be scheduled": {"waiting to be scheduled", "wsch"},
-    "in progress": {"in progress", "inprg"}
+    "APPR": {"approved", "appr"},
+    "NAPPR": {"not approved", "nappr"},
+    "REVISD": {"revised", "revisd"},
+    "WAPPR": {"waiting approval", "waiting for approval", "wappr"},
+    "WMATL": {"waiting materials", "wmatl"},
+    "WSCH": {"waiting to be scheduled", "wsch"},
+    "INPRG": {"in progress", "inprg"},
 }
 
 STATUS_DESCRIPTIONS = {
@@ -1270,7 +1270,81 @@ def build_spreadsheet_priority_answer(question):
 
     return "\n\n".join(answers)
 
+def build_spreadsheet_waiting_approval_list_answer(question):
+    """
+    List work orders that match a requested status such as WAPPR.
+    """
 
+    question_lower = (question or "").lower()
+
+    if "waiting" not in question_lower:
+        return ""
+
+    if not re.search(
+        r"\b(list|show|which|display|give)\b",
+        question_lower
+    ):
+        return ""
+
+    restore_persisted_session()
+
+    answers = []
+
+    for filepath in core.SESSION_FILES:
+
+        if not filepath.lower().endswith(
+            (".xlsx", ".xlsm", ".xls", ".csv")
+        ):
+            continue
+
+        rows = _spreadsheet_rows(filepath)
+
+        if len(rows) < 2:
+            continue
+
+        header = [col.strip().lower() for col in rows[0]]
+
+        if "work order" not in header:
+            continue
+
+        if "status" not in header:
+            continue
+
+        wo_index = header.index("work order")
+        status_index = header.index("status")
+
+        matches = []
+
+        for row in rows[1:]:
+
+            if len(row) <= max(wo_index, status_index):
+                continue
+
+            status = row[status_index].strip()
+
+            if not status:
+                continue
+
+            if _status_matches_question(
+                status,
+                question
+            ):
+                matches.append(
+                    row[wo_index].strip()
+                )
+
+        filename = os.path.basename(filepath)
+
+        if matches:
+            answers.append(
+                f"Work orders waiting for approval in "
+                f"{filename}: "
+                + ", ".join(matches)
+            )
+
+    return "\n\n".join(answers)
+
+    
 def build_spreadsheet_relationship_list_answer(question):
     """List relationships by direction, and by Use With when requested."""
 
