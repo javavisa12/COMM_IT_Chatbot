@@ -74,7 +74,7 @@ DEFAULT_SELECTS = {
 
     "MXAPIPO": (
         "ponum,description,status,"
-        "vendor,orderdate,requireddate"
+        "vendor,orderdate,requireddate,siteid"
     ),
     "MXAPILOCATIONS": (
         "location,description,status,"
@@ -91,6 +91,14 @@ DEFAULT_SELECTS = {
     "MXAPIMASTERPM": (
         "pmnum,description,status,"
         "frequency,frequencyunit"
+    ),
+    "MXAPISR": (
+        "ticketid,description,reportedby,status,"
+        "owner,ownergroup,vendor,priority,siteid"
+    ),
+    "MXAPIPR": (
+        "prnum,description,status,"
+        "siteid,requestedby,vendor"
     ),
 }
 
@@ -537,6 +545,23 @@ def get_location(location, select=None):
         "MXAPILOCATIONS",
         "location",
         location,
+        select=select,
+    )
+
+def get_pr(prnum, select=None):
+    return get_record(
+        "MXAPIPR",
+        "prnum",
+        prnum,
+        select=select,
+    )
+
+
+def get_sr(ticketid, select=None):
+    return get_record(
+        "MXAPISR",
+        "ticketid",
+        ticketid,
         select=select,
     )
 
@@ -1144,3 +1169,170 @@ def create_pm(
     result = create_record("MXAPIPM", payload, id_field="pmnum")
     result["message"] = "PM created successfully"
     return result
+
+def create_sr(
+    description: str,
+    siteid: str,
+    reportedby: str | None = None,
+    priority: int | None = None
+):
+
+    payload = {
+        "description": description,
+        "siteid": siteid
+    }
+
+    if reportedby:
+        payload["reportedby"] = reportedby
+
+    if priority:
+        payload["priority"] = priority
+
+    result = create_record(
+        "MXAPISR",
+        payload,
+        id_field="ticketid"
+    )
+
+    result["message"] = (
+        "Service Request created successfully"
+    )
+
+    record = result.get("record", {})
+
+    return {
+        "success": True,
+        "message": "Service Request created successfully",
+        "ticketid": (
+            record.get("ticketid")
+            or record.get("srnum")
+        ),
+        "description": record.get("description"),
+        "priority": record.get("priority"),
+        "status": record.get("status"),
+        "reportedby": record.get("reportedby"),
+        "owner": record.get("owner"),
+        "ownergroup": record.get("ownergroup")
+    }
+
+
+def create_pr(
+    description: str,
+    siteid: str,
+    requestedby: str | None = None
+):
+
+    payload = {
+        "description": description,
+        "siteid": siteid
+    }
+
+    if requestedby:
+        payload["requestedby"] = requestedby
+
+    result = create_record(
+        "MXAPIPR",
+        payload,
+        id_field="prnum"
+    )
+
+    result["message"] = (
+        "Purchase Requisition created successfully"
+    )
+
+    record = result.get("record", {})
+
+    return {
+        "success": True,
+        "message": "Purchase Requisition created successfully",
+        "prnum": record.get("prnum"),
+        "description": record.get("description"),
+        "status": record.get("status"),
+        "requestedby": (
+            record.get("requestedby")
+            or record.get("requestby")
+        ),
+        "siteid": record.get("siteid"),
+        "vendor": record.get("vendor")
+    }
+
+def create_po(
+    description: str,
+    vendor: str,
+    siteid: str
+):
+
+    payload = {
+        "description": description,
+        "vendor": vendor,
+        "siteid": siteid
+    }
+
+    result = create_record(
+        "MXAPIPO",
+        payload,
+        id_field="ponum"
+    )
+
+    result["message"] = (
+        "Purchase Order created successfully"
+    )
+
+    record = result.get("record", {})
+
+    return {
+        "success": True,
+        "message": "Purchase Order created successfully",
+        "ponum": record.get("ponum"),
+        "description": record.get("description"),
+        "vendor": record.get("vendor"),
+        "status": record.get("status"),
+        "siteid": record.get("siteid"),
+    }
+
+
+def approve_po(ponum: str):
+
+    po = get_purchase_order(ponum)
+
+    members = po.get("member", [])
+
+    if not members:
+        raise ValueError(
+            f"PO {ponum} not found"
+        )
+
+    record = members[0]
+
+    payload = {
+        "status": "APPR",
+        "siteid": record.get("siteid"),
+        "vendor": record.get("vendor")
+    }
+
+    url = f"{BASE_URL}/api/os/MXAPIPO"
+
+    response = requests.post(
+        url,
+        headers={
+            **HEADERS,
+            "Content-Type": "application/json"
+        },
+        params={
+            "lean": "1",
+            "oslc.where": f'ponum="{ponum}"'
+        },
+        json=payload,
+        verify=False,
+        timeout=30
+    )
+
+    response.raise_for_status()
+
+    return {
+        "success": True,
+        "ponum": ponum,
+        "status": "APPR",
+        "message": "Purchase Order approved successfully"
+    }
+

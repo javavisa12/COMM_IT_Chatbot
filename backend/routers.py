@@ -75,7 +75,9 @@ from maximo_service import (
     get_tool,
     get_work_order,
     get_pm,
-    get_master_pm
+    get_master_pm,
+    get_pr,
+    get_sr,
 )
 from mcp_client import MaximoMCPClient
 
@@ -85,8 +87,68 @@ PENDING_ACTIONS = {}
 PENDING_TOOL_LOOKUP = {}
 
 
+
+# Ordered (not a set) so detection is deterministic.
+# Declared here, BEFORE load_maximo_sites() runs. It used to be re-assigned to []
+# further down the module, which wiped the list loaded from Maximo at startup.
+KNOWN_MAXIMO_SITES = (
+    "BEDFORD",
+    "NASHUA",
+    "TEXAS",
+    "DENVER",
+    "FLEET",
+    "LAREDO",
+    "SHENZEN",
+    "MCLEAN"
+)
+_SITES_LAST_TRY = 0.0
+
+
+def ensure_known_sites(retry_after=60):
+    """Reload the site list if the startup load failed (Maximo down / slow)."""
+    global _SITES_LAST_TRY
+    if KNOWN_MAXIMO_SITES or time.time() - _SITES_LAST_TRY < retry_after:
+        return
+    load_maximo_sites()
+
+
+def load_maximo_sites():
+
+    global KNOWN_MAXIMO_SITES, _SITES_LAST_TRY
+    _SITES_LAST_TRY = time.time()
+
+    try:
+
+        result = get_object(
+            object_name="MXAPISITE",
+            page_size=500,
+            select="siteid"
+        )
+
+        KNOWN_MAXIMO_SITES = sorted({
+            row.get("siteid", "").upper()
+            for row in result.get("member", [])
+            if row.get("siteid")
+        })
+
+        print(
+            f"Loaded {len(KNOWN_MAXIMO_SITES)} sites"
+        )
+
+        print(KNOWN_MAXIMO_SITES)
+
+    except Exception as error:
+
+        print(
+            "Failed to load Maximo sites:",
+            error
+        )
+
+
+
 router = APIRouter()
 chat_history.init_db()
+load_maximo_sites()
 
 def write_audit_log(
     question,
@@ -134,7 +196,13 @@ MAXIMO_DESCRIPTION_OBJECTS = {
     "item": "MXAPIITEM",
     "person": "MXAPIPERSON",
     "pm": "MXAPIPM",
-    "master pm": "MXAPIMASTERPM"
+    "master pm": "MXAPIMASTERPM",
+    "purchase requisition": "MXAPIPR",
+    "pr": "MXAPIPR",
+    "purchase order": "MXAPIPO",
+    "service request": "MXAPISR",
+    "po": "MXAPIPO",
+    "sr": "MXAPISR"
 }
 
 # Single shared mapping from a resolved resource name to the API resource
@@ -150,6 +218,10 @@ MAXIMO_RESOURCE_API_NAMES = {
     "person": "people",
     "pm": "pms",
     "master pm": "master-pms",
+    "sr": "service-requests",
+    "service request": "service-requests",
+    "pr": "purchase-requisitions",
+    "purchase requisition": "purchase-requisitions"
 }
 
 # Resolved resource name -> Maximo object structure.
@@ -164,6 +236,12 @@ MAXIMO_RESOURCE_OBJECTS = {
     "person": "MXAPIPERSON",
     "pm": "MXAPIPM",
     "master pm": "MXAPIMASTERPM",
+    "sr": "MXAPISR",
+    "service request": "MXAPISR",
+    "pr": "MXAPIPR",
+    "purchase requisition": "MXAPIPR",
+    "po": "MXAPIPO",
+    "purchase order": "MXAPIPO",
 }
 
 # NOTE: "master pm" must come before "pm" so that "master pm 123" is not
@@ -253,7 +331,30 @@ MAXIMO_REFERENCE_APIS = {
             ("Location", "location", None),
             ("Frequency", "frequency", None),
         )
-    },
+    },      
+    "sr": {
+            "pattern":r"\b(?:sr|service\s+request)\s+([A-Za-z0-9._-]+)",
+            "identifier": "ticketid",
+            "fields": (
+                ("Summary", "description", "summary"),
+                ("Reported By", "reportedby", None),
+                ("Priority", "priority", None),
+                ("Vendor", "vendor", None),
+#("Status", "status", None),
+                ("Owner", "owner", None),
+                ("Owner Group", "ownergroup", None),
+            )
+        },
+   "pr": {
+            "pattern":r"\b(?:pr|purchase\s+requisition)\s+([A-Za-z0-9._-]+)",
+            "identifier": "prnum",
+            "fields": (
+                ("Description", "description", None),
+                ("Requested By", "requestedby", None),
+                ("Site", "siteid", None),
+                ("Vendor", "vendor", None),
+            )
+        },
 }
 
 
@@ -281,6 +382,8 @@ MAXIMO_COLLECTION_APIS = {
     r"\b(?:people|persons?|employees?)\b": "MXAPIPERSON",
     r"\bmaster\s+pms?\b": "MXAPIMASTERPM",
     r"\bpms?\b": "MXAPIPM",
+    r"\b(?:service\s+requests?|srs?)\b": "MXAPISR",
+    r"\b(?:purchase\s+requisitions?|prs?)\b": "MXAPIPR",
 }
 
 DYNAMIC_OBJECT_ALIASES = {
@@ -331,6 +434,13 @@ MAXIMO_SITE_FILTERABLE_OBJECTS = {
     "MXAPIWO",
     "MXAPITOOLINV",
     "MXAPILOCATIONS",
+    # These expose siteid too; before, a site named in the question was
+    # silently dropped for them.
+    "MXAPIPM",
+    "MXAPISR",
+    "MXAPIPR",
+    "MXAPIPO",
+    "MXAPIINVENTORY",
 }
 
 
@@ -340,6 +450,15 @@ MAXIMO_LOCATION_FILTERABLE_OBJECTS = {
     "MXAPIWO",
     "MXAPITOOLINV",
     "MXAPIPM",
+}
+
+# Objects where a location="X" where-clause is valid in chat queries.
+# (Used to be applied to every object, so e.g. contracts/POs got a bogus
+# location filter and errored or returned nothing.)
+MAXIMO_LOCATION_WHERE_OBJECTS = MAXIMO_LOCATION_FILTERABLE_OBJECTS | {
+    "MXAPILOCATIONS",
+    "MXAPISR",
+    "MXAPIINVENTORY",
 }
 
 
@@ -354,7 +473,11 @@ MAXIMO_OBJECT_IDENTIFIERS = {
     "MXAPIPERSON": "personid",
     "MXAPIPM": "pmnum",
     "MXAPIMASTERPM": "pmnum",
-}
+    "MXAPISR": "ticketid",
+    "MXAPIPR": "prnum",
+    }
+
+
 MAXIMO_SELECT_ALIASES = {
     "MXAPIASSET": {
         "assetnum": ("asset number", "assetnum"),
@@ -1539,8 +1662,45 @@ _AGENT_COMMAND_PREFIX = (
     r"^\s*(?:(?:please|kindly|can\s+you|could\s+you|would\s+you|"
     r"i\s+(?:want|need|would\s+like)\s+to|let'?s)\s+)*"
 )
-_AGENT_VERBS = r"(?:create|open|update|change|set|close|complete|cancel|assign|add)\b"
-_AGENT_TARGETS = r"\b(?:work\s*orders?|wo\s*#?\s*\d+|wos?|work\s*logs?|worklogs?)\b"
+_AGENT_VERBS = (
+    r"(?:"
+    r"create|"
+    r"open|"
+    r"update|"
+    r"change|"
+    r"set|"
+    r"close|"
+    r"complete|"
+    r"cancel|"
+    r"assign|"
+    r"add|"
+    r"approve|"
+    r"reject"
+    r")\b"
+)
+_AGENT_TARGETS = _AGENT_TARGETS = (
+    r"\b(?:"
+    r"work\s*orders?|"
+    r"wos?|"
+
+    r"assets?|"
+
+    r"contracts?|"
+
+    r"tools?|"
+
+    r"pms?|"
+
+    r"srs?|"
+    r"service\s+requests?|"
+
+    r"prs?|"
+    r"purchase\s+requisitions?|"
+
+    r"pos?|"
+    r"purchase\s+orders?"
+    r")\b"
+)
 
 
 # "create a new asset called X", "add tool X", "new pm ...", "make a contract ..."
@@ -1677,6 +1837,30 @@ def maximo_location_search_term(question):
     return None
 
 
+_FILTERABLE_NOUN_RE = re.compile(
+    r"\b(?:tools?|assets?|work\s*orders?|wos?|pms?|preventive\s+maintenance|"
+    r"service\s+requests?|srs?|purchase\s+(?:orders?|requisitions?)|pos?|prs?|"
+    r"inventory|items?)\b",
+    re.IGNORECASE,
+)
+
+
+def maximo_filtered_collection_request(question):
+    """True for "<things> at site X / location Y" style list requests.
+
+    Such a question is a FILTER on a collection. It must not be read as a
+    lookup of one location record: "work orders at location BR100" used to
+    become a lookup of location BR100, and "show tools in location CENTRAL
+    site BEDFORD" a lookup of a location named "tools in".
+    (Deliberately does not call maximo_collection_query: that function calls
+    maximo_reference, so doing so here would recurse.)
+    """
+    text = question or ""
+    if not _FILTERABLE_NOUN_RE.search(text):
+        return False
+    return bool(maximo_site_id(text) or maximo_location_code(text))
+
+
 def maximo_reference(question):
     """
     Return the Maximo object type and identifier
@@ -1704,8 +1888,10 @@ def maximo_reference(question):
         print(f"[PM DETECTED] {pmnum}")
         return "pm", pmnum
 
+    filtered_collection = maximo_filtered_collection_request(question)
+
     # Locations by description
-    location_name = maximo_location_name(question)
+    location_name = None if filtered_collection else maximo_location_name(question)
 
     if location_name:
         print(f"[LOCATION DETECTED] {location_name}")
@@ -1721,6 +1907,10 @@ def maximo_reference(question):
         )
 
         if not match:
+            continue
+
+        # "<things> at location X" is a filter, not a location lookup.
+        if resource == "location" and filtered_collection:
             continue
 
         identifier = (
@@ -2193,6 +2383,41 @@ def maximo_download_filter(question, object_name):
     if site_id and object_name in MAXIMO_SITE_FILTERABLE_OBJECTS:
         return "siteid", site_id
 
+    # ---------------------------------------------------------
+    # PO STATUS FILTER
+    # ---------------------------------------------------------
+    if object_name == "MXAPIPO":
+
+        q = question.lower()
+
+        if "waiting for approval" in q:
+            return "__where__", 'status="WAPPR"'
+
+        if "approved" in q:
+            return "__where__", 'status="APPR"'
+
+        if "closed" in q:
+            return "__where__", 'status="CLOSE"'
+
+
+    # ---------------------------------------------------------
+    # PR STATUS FILTER
+    # ---------------------------------------------------------
+    if object_name == "MXAPIPR":
+
+        q = question.lower()
+
+        if "waiting for approval" in q:
+            return "__where__", 'status="WAPPR"'
+
+        if "approved" in q:
+            return "__where__", 'status="APPR"'
+
+        if "closed" in q:
+            return "__where__", 'status="CLOSE"'
+
+        
+
     return None, None
 
 
@@ -2313,8 +2538,14 @@ def maximo_download_url(
     return url
 
 
-# Ordered (not a set) so detection is deterministic.
-KNOWN_MAXIMO_SITES = ("BEDFORD", "NASHUA", "TEXAS", "DENVER", "FLEET", "LAREDO", "SHENZEN", "MCLEAN")
+# Words that can follow "site" / precede "site" without being a site id.
+SITE_NON_ID_WORDS = {
+    "level", "wise", "based", "name", "names", "code", "codes", "list",
+    "details", "location", "locations", "asset", "assets", "wo", "tool",
+    "tools", "id", "ids", "only", "wide", "specific", "main", "same",
+    "other", "another", "different", "one", "two", "both", "any", "our",
+    "their", "your", "his", "her", "its", "work", "orders", "order",
+}
 
 
 def maximo_site_id(question):
@@ -2333,30 +2564,38 @@ def maximo_site_id(question):
     if not text:
         return None
 
+    ensure_known_sites()
+
+    print("KNOWN_MAXIMO_SITES =", KNOWN_MAXIMO_SITES)
+    print("QUESTION =", question)
+
     patterns = (
         r"\bsite\s*id\s*(?:is|=|:)?\s*['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?",
         r"\bsiteid\s*(?:is|=|:)?\s*['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?",
         r"\bsite\s*(?:is|=|:)\s*['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?",
-        r"\b(?:at|for|from|on)\s+site\s+['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?",
-        r"\b(?:at|in|for|from|on)\s+['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?\s+site\b",
+        r"\b(?:at|in|for|from|on|of|under|within)\s+(?:the\s+)?site\s+['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?",
+        r"\b(?:at|in|for|from|on|of|under|within)\s+['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?\s+site\b",
+        # bare "site BEDFORD" (lowest priority explicit form)
+        r"\bsite\s+['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?",
     )
 
     # Explicit "site X" phrasing wins; the hard-coded list is only a fallback.
     # (Previously an unordered set was scanned first, so a name such as
     # "Denver" anywhere in the text overrode "site id = SHENZEN".)
     for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
-        if not match:
-            continue
-        candidate = match.group(1)
-        # "in the site" / "at this site" are not site ids.
-        if candidate.lower() in MAXIMO_NON_IDENTIFIER_WORDS:
-            continue
-        return candidate.upper()
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            candidate = match.group(1)
+            # "in the site" / "at this site" are not site ids.
+            if candidate.lower() in MAXIMO_NON_IDENTIFIER_WORDS:
+                continue
+            if candidate.lower() in SITE_NON_ID_WORDS:
+                continue
+            return candidate.upper()
 
     text_upper = text.upper()
     for site in KNOWN_MAXIMO_SITES:
         if re.search(rf"\b{re.escape(site)}\b", text_upper):
+            print("SITE MATCH =", site)
             return site
 
     return None
@@ -2420,6 +2659,10 @@ def maximo_collection_where(question, object_name):
     # ---------------------------------------------------------
     # Site filters apply only to Maximo objects that expose siteid.
     site_id = maximo_site_id(question)
+
+    print("SITE ID DETECTED:", site_id)
+    print("OBJECT:", object_name)
+
 
     if site_id and object_name in MAXIMO_SITE_FILTERABLE_OBJECTS:
         filters.append(f'siteid="{site_id}"')
@@ -2566,7 +2809,7 @@ def maximo_collection_where(question, object_name):
     #   in location KL01
     #   for/of/under location KL01, "in KL01 location"
     location_code = maximo_location_code(question)
-    if location_code:
+    if location_code and object_name in MAXIMO_LOCATION_WHERE_OBJECTS:
         # Maximo stores location codes in upper case.
         filters.append(f'location="{location_code.upper()}"')
 
@@ -2830,17 +3073,28 @@ def child_asset_requested(question):
 def maximo_location_code(question):
     """Extract an explicit location code (e.g. KL01) from natural language."""
 
+    # "location <code>" forms come BEFORE the "<code> location" form so that
+    # "work orders in bedford location BR100" gives BR100, not "bedford".
     patterns = (
         r"\blocation\s*(?:is|=|:)\s*['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?",
         r"\b(?:at|in|from|for|of|under|within|on)\s+(?:the\s+)?location\s+['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?",
-        r"\b(?:at|in|from|for|of|under|within|on)\s+['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?\s+location\b",
+        r"\blocated\s+(?:at|in|under|within|on)\s+(?:location\s+)?['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?",
         r"\blocation\s+['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?",
+        r"\b(?:at|in|from|for|of|under|within|on)\s+['\"]?([A-Za-z0-9][A-Za-z0-9._-]*)['\"]?\s+location\b",
     )
+    ensure_known_sites()
+    site_id = maximo_site_id(question)
     for pattern in patterns:
         for match in re.finditer(pattern, question or "", re.IGNORECASE):
             code = match.group(1).strip()
-            if code.lower() not in LOCATION_CODE_STOPWORDS:
-                return code
+            if code.lower() in LOCATION_CODE_STOPWORDS:
+                continue
+            # A site name is not a location code ("in bedford location ...").
+            if code.upper() in KNOWN_MAXIMO_SITES or (
+                site_id and code.upper() == site_id
+            ):
+                continue
+            return code
     return None
 
 
@@ -4286,6 +4540,26 @@ def get_maintenance_focus_recommendations():
 
     return "\n".join(lines)
 
+def get_pr(prnum, select=None):
+    """Fetch one Purchase Requisition."""
+
+    return get_record(
+        "MXAPIPR",
+        "prnum",
+        prnum,
+        select=select,
+    )
+
+
+def get_sr(ticketid, select=None):
+    """Fetch one Service Request by SR number."""
+
+    return get_record(
+        "MXAPISR",
+        "ticketid",
+        ticketid,
+        select=select,
+    )
 
 
 def get_maintenance_dashboard():
@@ -4736,6 +5010,12 @@ def get_maximo_summary_answer(question, target):
                 "person": get_person,
                 "pm": get_pm,
                 "master pm": get_master_pm,
+                "sr": get_sr,
+                "service request": get_sr,
+                "pr": get_pr,
+                "purchase requisition": get_pr,
+                "po": get_purchase_order,
+
             }
 
             if select:
@@ -5421,31 +5701,47 @@ def get_maximo_api_record(resource, identifier):
 
     if resource == "work-orders":
         return get_work_order(identifier)
+
     if resource == "assets":
         return get_asset(identifier)
+
     resource_apis = {
         "contracts": "contract",
         "tools": "tool",
         "items": "item",
+
         "purchase-orders": "purchase order",
+
+        "purchase-requisitions": "pr",
+        "service-requests": "sr",
+
         "locations": "location",
         "people": "person",
         "pms": "pm",
         "master-pms": "master pm",
     }
+
     key = resource_apis.get(resource)
+
     if not key:
         raise ValueError("Unsupported Maximo resource")
+
     api_getters = {
         "contract": get_contract,
         "tool": get_tool,
         "item": get_item,
+
         "purchase order": get_purchase_order,
+
+        "pr": get_pr,
+        "sr": get_sr,
+
         "location": get_location,
         "person": get_person,
         "pm": get_pm,
-        "master pm": get_master_pm
+        "master pm": get_master_pm,
     }
+
     return api_getters[key](identifier)
 
 
@@ -6244,6 +6540,47 @@ def _route_message(request):
     if maintenance_focus_requested(message):
         clear_conversation_memory()
         return get_maintenance_focus_recommendations(), False
+
+    # ---------------------------------------------------------
+    # APPROVAL DASHBOARD
+    # ---------------------------------------------------------
+
+    approval_phrases = (
+        "pending approvals",
+        "show pending approvals",
+        "what needs approval",
+        "approval dashboard",
+        "awaiting approval",
+        "items awaiting approval",
+        "what requires approval"
+    )
+
+    if any(
+        phrase in message.lower()
+        for phrase in approval_phrases
+    ):
+
+        print("APPROVAL DASHBOARD REQUEST")
+
+        try:
+
+            result = _run_mcp_tool(
+                "get_pending_approvals",
+                {}
+            )
+
+            try:
+                return result.content[0].text, False
+            except Exception:
+                return str(result), False
+
+        except Exception as error:
+
+            return (
+                f"Unable to retrieve pending approvals: {error}",
+                False
+            )
+        
     
     if asset_360_requested(message):
 
@@ -6317,6 +6654,8 @@ def _route_message(request):
         if parent_asset:
             return _child_assets_answer(parent_asset), False
 
+    
+
     # ---------------------------------------------------------
     # EXACT RECORD LOOKUPS
     # ---------------------------------------------------------
@@ -6381,11 +6720,23 @@ def _route_message(request):
 
     collection_object = maximo_collection_query(message)
     site_id = maximo_site_id(message)
+    location_filter = maximo_location_code(message)
 
     # Resolve explicit collection requests before the generic summary/LLM path.
+    # A location-only filter now qualifies too (it used to need a site). Tool
+    # name searches keep their own branch below, which also applies location.
     if (
         collection_object
-        and site_id
+        and (
+            site_id
+            or (
+                location_filter
+                and not (
+                    collection_object == "MXAPITOOLINV"
+                    and maximo_tool_search_term(message)
+                )
+            )
+        )
         and not maximo_collection_count_requested(message)
     ):
         clear_conversation_memory()

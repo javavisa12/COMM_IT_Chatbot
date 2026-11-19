@@ -451,6 +451,179 @@ def plan_action(question: str):
 
         return {"tool": "create_pm", "arguments": arguments}
 
+         # --------------------------------------------------
+    # CREATE SR
+    # --------------------------------------------------
+
+    match = re.match(
+        _CREATE +
+        r"(?:sr|service\s+request)\b" +
+        _CALLED +
+        r"\s*(.*)",
+        q,
+        re.I | re.S
+    )
+
+    if match:
+
+        rest = match.group(1)
+
+        site, rest = _pull_site(rest, siteid)
+
+        reportedby, rest = _pull(
+            rest,
+            r"\breported\s+by\s+([\w.-]+)"
+        )
+
+        priority, rest = _pull(
+            rest,
+            r"\bpriority\s+(\d+)"
+        )
+
+        description = _tidy(rest)
+
+        if not description:
+            return {
+                "tool": None,
+                "arguments": {},
+                "message": "Please provide a service request description."
+            }
+
+        arguments = {
+            "description": description,
+            "siteid": site
+        }
+
+        if reportedby:
+            arguments["reportedby"] = reportedby
+
+        if priority:
+            arguments["priority"] = int(priority)
+
+        return {
+            "tool": "create_sr",
+            "arguments": arguments
+        }
+
+    # --------------------------------------------------
+    # CREATE PR
+    # --------------------------------------------------
+
+    match = re.match(
+        _CREATE +
+        r"(?:pr|purchase\s+requisition)\b" +
+        _CALLED +
+        r"\s*(.*)",
+        q,
+        re.I | re.S
+    )
+
+    if match:
+
+        rest = match.group(1)
+
+        site, rest = _pull_site(rest, siteid)
+
+        requestedby, rest = _pull(
+            rest,
+            r"\brequested\s+by\s+([\w.-]+)"
+        )
+
+        description = _tidy(rest)
+
+        if not description:
+            return {
+                "tool": None,
+                "arguments": {},
+                "message": "Please provide a requisition description."
+            }
+
+        arguments = {
+            "description": description,
+            "siteid": site
+        }
+
+        if requestedby:
+            arguments["requestedby"] = requestedby
+
+        return {
+            "tool": "create_pr",
+            "arguments": arguments
+        }
+
+    # --------------------------------------------------
+    # CREATE PO
+    # --------------------------------------------------
+
+    match = re.match(
+        _CREATE +
+        r"(?:po|purchase\s+order)\b" +
+        _CALLED +
+        r"\s*(.*)",
+        q,
+        re.I | re.S
+    )
+
+    if match:
+
+        rest = match.group(1)
+
+        site, rest = _pull_site(rest, siteid)
+
+        vendor, rest = _pull(
+            rest,
+            r"\bvendor\s+([\w.-]+)"
+        )
+
+        description = _tidy(rest)
+
+        if not description:
+            return {
+                "tool": None,
+                "arguments": {},
+                "message": "Please provide a purchase order description."
+            }
+
+        if not vendor:
+            return {
+                "tool": None,
+                "arguments": {},
+                "message":
+                    "Vendor is required. Example: Create PO for bearings vendor DATACHIP"
+            }
+
+        arguments = {
+            "description": description,
+            "vendor": vendor,
+            "siteid": site
+        }
+
+        return {
+            "tool": "create_po",
+            "arguments": arguments
+        }
+
+
+    #--------------------------------------------------
+    # APPROVE PO
+    #-------------------------------------------------- 
+    match = re.search(
+    r"approve\s+(?:po|purchase\s+order)\s+([\w.-]+)",
+    q,
+    re.I
+)
+
+    if match:
+
+        return {
+            "tool": "approve_po",
+            "arguments": {
+                "ponum": match.group(1)
+            }
+        }
+
+
+
     # --------------------------------------------------
     # CREATE WORK ORDER
     # --------------------------------------------------
@@ -484,6 +657,8 @@ def plan_action(question: str):
                 "siteid": siteid
             }
         }
+
+
 
     # --------------------------------------------------
     # NO MATCH

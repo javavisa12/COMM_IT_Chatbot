@@ -36,7 +36,22 @@ from maximo_service import (
     get_master_pm,
     get_object,
     get_object_count,
+    get_sr,
+    get_pr,
+    get_purchase_order,
+    approve_po
+    
 )
+
+
+from backend.notifications.notification_engine import (
+    build_approval_summary
+)
+
+from backend.notifications.teams_notifier import (
+    send_teams_message
+)
+
 
 mcp = FastMCP("Maximo Assistant")
 print("=== MCP SERVER VERSION 3 ===")
@@ -64,6 +79,10 @@ def search_contract(contractnum: str):
 def search_tool(itemnum: str):
     return get_tool(itemnum)
 
+@mcp.tool()
+def search_sr(ticketid: str):
+    return get_sr(ticketid)
+
 
 @mcp.tool()
 def search_inventory_item(itemnum: str):
@@ -76,6 +95,10 @@ def search_site(siteid: str):
         where=f'siteid="{siteid}"',
         page_size=5
     )
+
+@mcp.tool()
+def search_po(ponum: str):
+    return get_purchase_order(ponum)
 
 
 @mcp.tool()
@@ -430,6 +453,71 @@ def create_contract(
         enddate=enddate
     )
 
+@mcp.tool()
+def create_sr(
+    description: str,
+    siteid: str,
+    reportedby: str | None = None,
+    priority: int | None = None
+):
+    """
+    Create a Service Request.
+
+    Examples:
+    - Create service request for leaking roof
+    - Create SR for cooling tower vibration
+    """
+
+    return maximo_service.create_sr(
+        description=description,
+        siteid=siteid,
+        reportedby=reportedby,
+        priority=priority
+    )
+
+@mcp.tool()
+def create_pr(
+    description: str,
+    siteid: str,
+    requestedby: str | None = None
+):
+    """
+    Create Purchase Requisition.
+
+    Examples:
+    - Create PR for pump seals
+    - Create purchase requisition for bearings
+    """
+
+    return maximo_service.create_pr(
+        description=description,
+        siteid=siteid,
+        requestedby=requestedby
+    )
+
+@mcp.tool()
+def create_po(
+    description: str,
+    vendor: str,
+    siteid: str
+):
+    """
+    Create Purchase Order.
+
+    Examples:
+    - Create PO for vendor DATACHIP
+    - Create purchase order for bearings
+    """
+
+    return maximo_service.create_po(
+        description=description,
+        vendor=vendor,
+        siteid=siteid
+    )
+
+
+
+
 
 # --------------------------------------------------
 # PURCHASE ORDER ACTIONS
@@ -455,6 +543,11 @@ def list_itemsets():
     )
 
 
+@mcp.tool()
+def search_pr(prnum: str):
+    return get_pr(prnum)
+
+
 
 # --------------------------------------------------
 # LABOR ASSIGNMENT
@@ -469,6 +562,122 @@ def assign_labor(
         wonum,
         laborcode
     )
+
+
+# --------------------------------------------------
+# MCP NOTIFICATIONS
+# --------------------------------------------------
+@mcp.tool()
+def send_approval_summary():
+
+    summary = build_approval_summary()
+
+    send_teams_message(summary)
+
+    return {
+        "success": True,
+        "message": "Approval summary sent"
+    }
+
+
+@mcp.tool()
+def get_pending_approvals():
+
+    return build_approval_summary()
+
+@mcp.tool()
+def get_pending_po_approvals():
+
+    return get_object(
+        object_name="MXAPIPO",
+        where='status="WAPPR"',
+        page_size=100,
+        select=(
+            "ponum,"
+            "vendor,"
+            "status,"
+            "description"
+        )
+    )
+
+@mcp.tool()
+def get_pending_pr_approvals():
+
+    return get_object(
+        object_name="MXAPIPR",
+        where='status="WAPPR"',
+        page_size=100,
+        select=(
+            "prnum,"
+            "status,"
+            "description,"
+            "requestedby"
+        )
+    )
+
+@mcp.tool()
+def get_open_service_requests():
+
+    return get_object(
+        object_name="MXAPISR",
+        where='status!="RESOLVED"',
+        page_size=100
+    )
+
+@mcp.tool()
+def send_daily_maintenance_digest():
+
+    open_wo = get_object_count(
+        "MXAPIWO",
+        where='status!="CLOSE"'
+    )
+
+    emergency = get_object_count(
+        "MXAPIWO",
+        where='worktype="EM"'
+    )
+
+    priority1 = get_object_count(
+        "MXAPIWO",
+        where='wopriority=1'
+    )
+
+    message = f"""
+Maintenance Digest
+
+Open Work Orders: {open_wo}
+
+Priority 1 Work Orders: {priority1}
+
+Emergency Work Orders: {emergency}
+"""
+
+    send_teams_message(message)
+
+    return {
+        "success": True,
+        "message": "Maintenance digest sent"
+    }
+
+
+
+@mcp.tool()
+def approve_po(
+    ponum: str
+):
+    """
+    Approve a Purchase Order.
+
+    Example:
+    - Approve PO 1106
+    """
+
+    return maximo_service.approve_po(
+        ponum
+    )
+
+
+
 
 
 # --------------------------------------------------
