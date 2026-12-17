@@ -2,12 +2,14 @@
 
 import asyncio
 import concurrent.futures
+import contextvars
 import csv
 import io
 import json
 import os
 import re
 import tempfile
+import threading
 import time
 from urllib.parse import parse_qs, quote, urlsplit
 from collections import Counter
@@ -60,6 +62,12 @@ from backend.services.rag_service import (
 )
 
 from maximo_service import (
+    find_work_order_for_approval,
+    find_work_order,
+    internal_wo_status,
+    wo_status_label,
+    work_order_assignments,
+    group_count,
     DEFAULT_SELECTS,
     MaximoConfigurationError,
     MAXIMO_OBJECTS,
@@ -79,12 +87,64 @@ from maximo_service import (
     get_pr,
     get_sr,
 )
+from maximo_mcp_client import (
+    MAXIMO_MCP_URL,
+    MCP_PROVIDER,
+    hybrid_mcp_client,
+)
 from mcp_client import MaximoMCPClient
+from backend.services import analytics
+from backend.services.analytics import maintenance_dashboard
+from backend.services.answer_formatter import markdown_table
+from backend.services.gateway_tools import match_gateway_request
+from backend.services.load_more import load_more
+from backend.services.wo_lifecycle import say_link
+from backend.services import wo_filters
+from backend.services import saved_views
+from backend.services import focus_record
+from backend.services import field_actions
+from backend.services.maximo_schema import format_schema_answer, schema_question
+from backend.services.presentation import (
+    LIST_COLUMNS,
+    _argument_rows,
+    action_confirmation,
+    action_done,
+    action_failed,
+    action_title,
+    list_select,
+    count_answer,
+    list_answer,
+    describe_where,
+    fmt_value,
+    record_card,
+    records_table,
+    shown_note,
+)
+from backend.services.use_cases import (
+    OPEN_WO_WHERE,
+    _pick_record_id,
+    asset_history_requested,
+    get_asset_work_history,
+    get_storeroom_check_answer,
+    get_supervisor_morning_brief,
+    manuals_plus_maximo_requested,
+    storeroom_check_requested,
+    supervisor_morning_brief_requested,
+)
 
-mcp_client = MaximoMCPClient()
+# MCP_PROVIDER=gateway (default): the chatbot talks only to our gateway MCP
+# server (mcp_server.py), which proxies IBM's Maximo MCP tools and adds the
+# analytics / recommendation / prediction / business-rule tools.
+# MCP_PROVIDER=hybrid: the older in-process path (IBM MCP + local overlay).
+mcp_client = (
+    hybrid_mcp_client
+    if MCP_PROVIDER == "hybrid" and MAXIMO_MCP_URL
+    else MaximoMCPClient()
+)
 
-PENDING_ACTIONS = {}
-PENDING_TOOL_LOOKUP = {}
+# Per browser session (see backend/core.py): one user's YES never runs another's plan.
+PENDING_ACTIONS = core.SessionDict("pending_actions")
+PENDING_TOOL_LOOKUP = core.SessionDict("pending_tool_lookup")
 
 
 
@@ -121,8 +181,8 @@ def load_maximo_sites():
 
         result = get_object(
             object_name="MXAPISITE",
-            page_size=500,
-            select="siteid"
+            page_size=100,
+            select="siteid" 
         )
 
         KNOWN_MAXIMO_SITES = sorted({
@@ -164,6 +224,7 @@ def write_audit_log(
 
         audit.write(
             json.dumps({
+                "timestamp": datetime.utcnow().isoformat() + "Z",
                 "question": question,
                 "plan": plan,
                 "result": str(result)
@@ -248,7 +309,7 @@ MAXIMO_RESOURCE_OBJECTS = {
 # swallowed by the plain "pm" pattern.
 MAXIMO_REFERENCE_APIS = {
     "contract": {
-        "pattern": r"\bcontract\s*(?:number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
+        "pattern": r"\bcontract(?![A-Za-z])\s*(?:number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
         "identifier": "contractnum",
         "fields": (
             ("Vendor", "vendor", None),
@@ -258,7 +319,7 @@ MAXIMO_REFERENCE_APIS = {
         )
     },
     "tool": {
-        "pattern": r"\btools?\s*(?:number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
+        "pattern": r"\btools?(?![A-Za-z])\s*(?:number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
         "identifier": "itemnum",
         "fields": (
             ("Status", "status", "itemstatus"),
@@ -269,7 +330,7 @@ MAXIMO_REFERENCE_APIS = {
         )
     },
     "item": {
-        "pattern": r"\bitems?\s*(?:number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
+        "pattern": r"\bitems?(?![A-Za-z])\s*(?:number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
         "identifier": "itemnum",
         "fields": (
             ("Status", "status", None),
@@ -290,7 +351,7 @@ MAXIMO_REFERENCE_APIS = {
         )
     },
     "location": {
-        "pattern": r"\blocations?\s*(?:number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
+        "pattern": r"\blocations?(?![A-Za-z])\s*(?:number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
         "identifier": "location",
         "fields": (
             ("Status", "status_description", "status"),
@@ -300,7 +361,7 @@ MAXIMO_REFERENCE_APIS = {
         )
     },
     "person": {
-        "pattern": r"\b(?:people|person|employee)s?\s*(?:id|number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
+        "pattern": r"\b(?:people|person|employee)s?(?![A-Za-z])\s*(?:id|number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
         "identifier": "personid",
         "fields": (
             ("Name", "displayname", None),
@@ -646,8 +707,7 @@ class SaveChatRequest(BaseModel):
     conversation_id: str | None = None
 
 
-# Number of exchanges recorded since the summary was last refreshed.
-_MESSAGES_SINCE_SUMMARY = 0
+_SUMMARY_LOCK = threading.Lock()
 
 
 def update_summary():
@@ -656,6 +716,7 @@ def update_summary():
     if not RECENT_MESSAGES:
         return
 
+    snapshot = list(RECENT_MESSAGES)
     summary_prompt = f"""
 Existing Summary
 
@@ -663,7 +724,7 @@ Existing Summary
 
 Recent Conversation
 
-{json.dumps(RECENT_MESSAGES, indent=2)}
+{json.dumps(snapshot, indent=2)}
 
 Update the summary.
 
@@ -677,35 +738,36 @@ Keep:
 Maximum 500 words.
 """
 
-    try:
+    with _SUMMARY_LOCK:
+        try:
+            core.CHAT_SUMMARY = generate_response([
+                {
+                    "role": "user",
+                    "content": summary_prompt
+                }
+            ])
 
-        core.CHAT_SUMMARY = generate_response([
-            {
-                "role": "user",
-                "content": summary_prompt
-            }
-        ])
+            print("\nSUMMARY UPDATED\n")
 
-        print("\nSUMMARY UPDATED\n")
-
-    except Exception as error:
-        print("SUMMARY ERROR:", error)
+        except Exception as error:
+            print("SUMMARY ERROR:", error)
 
 
 def maybe_update_summary():
-    """Refresh the summary once every five recorded exchanges.
+    """Refresh the summary in the background once every five recorded exchanges."""
 
-    Counting exchanges directly keeps the cadence correct even after
-    RECENT_MESSAGES is trimmed to MAX_RECENT_MESSAGES (when its length would
-    otherwise stay constant).
-    """
-
-    global _MESSAGES_SINCE_SUMMARY
-
-    _MESSAGES_SINCE_SUMMARY += 1
-    if _MESSAGES_SINCE_SUMMARY >= 5:
-        _MESSAGES_SINCE_SUMMARY = 0
-        update_summary()
+    session = core.current_session()
+    session.messages_since_summary += 1
+    if session.messages_since_summary >= 5:
+        session.messages_since_summary = 0
+        # A new thread starts without the request's context; copy it so the
+        # summary is written to this user's session.
+        threading.Thread(
+            target=contextvars.copy_context().run,
+            args=(update_summary,),
+            name="chat-summary-updater",
+            daemon=True,
+        ).start()
 
 
 @router.get("/")
@@ -715,14 +777,21 @@ def home():
 
 
 @router.get("/health")
-def health():
+def health(check_llm: bool = False):
+    from maximo_service import API_KEY as MAXIMO_API_KEY
 
-    return {
+    payload = {
         "status": "ok",
+        "active_sessions": core.session_count(),
         "files_in_session": len(SESSION_FILES),
         "recent_messages": len(RECENT_MESSAGES),
-        "summary_length": len(core.CHAT_SUMMARY)
+        "summary_length": len(core.CHAT_SUMMARY),
+        "maximo_configured": bool(MAXIMO_API_KEY),
+        "known_sites": len(KNOWN_MAXIMO_SITES),
     }
+    if check_llm:
+        payload["llm_available"] = llm.is_healthy(timeout=0.5)
+    return payload
 
 
 def target_tool_status(question):
@@ -1348,6 +1417,53 @@ def _run_mcp_tool(tool, arguments):
         ).result()
 
 
+def _gateway_answer(tool, arguments):
+    """Run one gateway MCP tool and return its text for the chat."""
+
+    print(f"[GATEWAY] {tool} {arguments}")
+    try:
+        result = _run_mcp_tool(tool, arguments)
+    except Exception as error:
+        return f"The Maximo gateway could not run {tool}: {error}"
+    text = "\n".join(
+        getattr(block, "text", "") for block in (getattr(result, "content", None) or [])
+    ).strip()
+    if getattr(result, "isError", False):
+        return f"⚠️ {text or f'{tool} failed.'}"
+    return text or f"{tool} returned no data."
+
+
+_IBM_SCHEMA_CACHE = {}
+_IBM_SCHEMA_TTL_SECONDS = 3600
+
+
+def _parse_schema_result(api, result):
+    text = "".join(getattr(block, "text", "") for block in (getattr(result, "content", None) or []))
+    if getattr(result, "isError", False):
+        raise RuntimeError(text or f"apischema({api}) failed")
+    return getattr(result, "structuredContent", None) or json.loads(text)
+
+
+def _ibm_schema(api):
+    """Schema for one object structure from IBM's Maximo MCP server (via the gateway), cached 1h."""
+
+    api = api.lower()
+    cached = _IBM_SCHEMA_CACHE.get(api)
+    if cached and time.monotonic() - cached[0] < _IBM_SCHEMA_TTL_SECONDS:
+        return cached[1]
+    schema = _parse_schema_result(api, _run_mcp_tool("apischema", {"api": api}))
+    _IBM_SCHEMA_CACHE[api] = (time.monotonic(), schema)
+    return schema
+
+
+def _schema_answer(request):
+    try:
+        schema = _ibm_schema(request["api"])
+    except Exception as error:
+        return (f"IBM's Maximo MCP server could not return the schema for `{request['api']}`: {error}")
+    return format_schema_answer(schema, request)
+
+
 def _audit(question, plan, result):
     """Best-effort audit trail for executed write actions."""
 
@@ -1483,13 +1599,7 @@ def handle_pending_tool_status(message):
         "arguments": {"itemnum": tool, "status": status}
     }
     _set_pending_plan(plan, f"change tool {tool} status to {status}")
-    return {
-        "response": (
-            "Approval required:\n\n"
-            f"{json.dumps(plan, indent=2)}\n\n"
-            "Reply YES to continue."
-        )
-    }
+    return {"response": action_confirmation(plan)}
 
 def handle_pending_tool_lookup(message):
     pending = PENDING_TOOL_LOOKUP.get("latest")
@@ -1584,6 +1694,46 @@ async def add_worklog(request: dict):
     )
 
 
+@router.get("/mcp/status")
+async def mcp_status():
+    if hasattr(mcp_client, "status"):
+        if hasattr(mcp_client, "_discover_remote_tools"):
+            await mcp_client._discover_remote_tools()
+        return mcp_client.status()
+    tools = (await mcp_client.list_tools()).tools
+    ibm = [t.name for t in tools if (t.description or "").startswith("[IBM Maximo MCP]")]
+    return {
+        "provider": "gateway",
+        "remote_url": MAXIMO_MCP_URL or None,
+        "local_mcp_on_hold": False,
+        "remote_tools": ibm,
+        "gateway_tool_count": len(tools),
+        "gateway_tools": sorted(t.name for t in tools),
+    }
+
+
+@router.get("/mcp/schema/{api}")
+async def mcp_schema(api: str):
+    if hasattr(mcp_client, "get_schema_with_overlay"):
+        try:
+            return await mcp_client.get_schema_with_overlay(api)
+        except Exception as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+    # Gateway mode: ask IBM's apischema tool through the gateway.
+    try:
+        schema = _parse_schema_result(api, await mcp_client.call_tool("apischema", {"api": api.lower()}))
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    properties = schema.get("properties", {})
+    return {
+        "api": api.lower(),
+        "remote_mcp_available": True,
+        "remote_attribute_count": len(properties),
+        "required": schema.get("required", []),
+        "attributes": {name: {"source": "remote_mcp", "schema": prop} for name, prop in properties.items()},
+    }
+
+
 @router.post("/rebuild-rag")
 def rebuild_rag():
 
@@ -1656,6 +1806,11 @@ def maximo_work_order_number(question):
     if identifier.casefold() in MAXIMO_NON_IDENTIFIER_WORDS:
         return None
 
+    # Alphabetic IDs are written as codes ("work order ABC"); a lowercase word
+    # without digits ("work order trend", "wo backlog") is part of the sentence.
+    if not re.search(r"\d", identifier) and not identifier.isupper():
+        return None
+
     return identifier
 
 _AGENT_COMMAND_PREFIX = (
@@ -1675,7 +1830,10 @@ _AGENT_VERBS = (
     r"assign|"
     r"add|"
     r"approve|"
-    r"reject"
+    r"reject|"
+    r"route|"
+    r"accept|"
+    r"send\s+back"
     r")\b"
 )
 _AGENT_TARGETS = _AGENT_TARGETS = (
@@ -1710,6 +1868,26 @@ _AGENT_CREATE_REQUEST = (
     r"(?:asset|tool|contract|pm|preventive\s+maintenance)\b"
 )
 
+# Field-technician actuals: "report 2 hours for WILSON on WO 1001", "WILSON worked 3h on
+# work order 1001", "used 2 of item 0-0001 on wo 1001", "meter reading 1234 on asset
+# 11430", "complete WO 1001 with problem LEAK cause WORN remedy REPLACE".
+_AGENT_FIELD_TECH = (
+    _AGENT_COMMAND_PREFIX
+    + r"(?:(?:report|log|book|record|add|charge|enter|issue|use|used|consumed|update|complete|finish)\b.*"
+      r"(?:\b\d+(?:\.\d+)?\s*(?:h|hrs?|hours?)\b|\bmeter\b|\breading\b|\bproblem\b|\bitem\b"
+      r"|\b\d+(?:\.\d+)?\s*(?:x|pcs?|units?|of)\s)"
+      r"|[a-z][\w.-]*\s+(?:worked|spent)\s+\d)"
+    # "meter reading 1234 on asset 11430", "asset 11430 TEMP meter is 55" (no verb first)
+    + r"|^(?=.*\bmeter\b)(?=.*\basset\b).*\b(?:reading|is|to|=|reads?)\s*-?\d"
+)
+_QUESTION_START = r"^\s*(?:how|what|which|show|list|when|who|why|is|are|does|do|did|can\s+i\s+see)\b"
+
+_AGENT_FAULT_REQUEST = (
+    _AGENT_COMMAND_PREFIX +
+    r"(?:report|log|submit|raise|file|open)\s+(?:a\s+|an\s+)?"
+    r"(?:fault|issue|incident|problem|service\s+request|sr)\b"
+)
+
 
 def agent_action_requested(question):
     """True only for an imperative request to change a work order / work log.
@@ -1729,7 +1907,9 @@ def agent_action_requested(question):
     is_command = bool(re.search(_AGENT_COMMAND_PREFIX + _AGENT_VERBS, text))
     has_target = bool(re.search(_AGENT_TARGETS, text))
     is_create = bool(re.search(_AGENT_CREATE_REQUEST, text))
-    result = (is_command and has_target) or is_create
+    is_fault = bool(re.search(_AGENT_FAULT_REQUEST, text))
+    is_field_tech = bool(re.search(_AGENT_FIELD_TECH, text)) and not re.search(_QUESTION_START, text)
+    result = (is_command and has_target) or is_create or is_fault or is_field_tech
 
     print(f"[AGENT CHECK] command={is_command} target={has_target} -> {result}")
     return result
@@ -2613,6 +2793,8 @@ def work_order_status_from_question(question):
     # Order matters: WAPPR must be tested before APPR.
     status_patterns = (
         ("WAPPR", r"\bwappr\b|\b(?:waiting|awaiting|pending)\s+(?:for\s+)?approval\b"),
+        ("WMATL", r"\bwmatl\b|\b(?:waiting|awaiting)\s+(?:for\s+|on\s+)?(?:materials?|parts)\b"),
+        ("WSCH", r"\bwsch\b|\b(?:waiting|awaiting)\s+(?:to\s+be\s+|for\s+)?schedul"),
         ("APPR", r"\bappr\b|\bapproved\b"),
         ("INPRG", r"\binprg\b|\bin[\s-]?progress\b"),
         ("COMP", r"\bcomp\b|\bcompleted?\b"),
@@ -2649,8 +2831,20 @@ def work_order_pending_where():
     )
 
 
+OPEN_SR_WHERE = 'status!="RESOLVED" and status!="CLOSED" and status!="CANCELLED"'
+STATE_FILTERABLE_OBJECTS = {"MXAPIASSET", "MXAPILOCATIONS", "MXAPIPM", "MXAPIITEM", "MXAPIPERSON", "MXAPICONTRACT"}
+
+
+def work_order_filter_spec(question):
+    """(spec, warnings) for a work-order question, using the router's site/location detectors."""
+    return wo_filters.parse(question, site=maximo_site_id(question), location=maximo_location_code(question))
+
+
 def maximo_collection_where(question, object_name):
     """Build safe OSLC filters for supported Maximo collection queries."""
+
+    if object_name == "MXAPIWO":
+        return wo_filters.where(work_order_filter_spec(question)[0])
 
     filters = []
 
@@ -2769,16 +2963,19 @@ def maximo_collection_where(question, object_name):
 
     question_lower = (question or "").lower()
 
-    for status_code, aliases in STATUS_ALIASES.items():
+    # One status filter at most. Word boundaries matter: "appr" must not match
+    # inside "wappr" (that used to produce status="APPR" and status="WAPPR").
+    status_filter = None
+    if status_match and status_match.group(1).lower() not in ("open", "pending"):
+        status_filter = f'status="{status_match.group(1).upper()}"'
+    else:
+        for status_code, aliases in STATUS_ALIASES.items():
+            if any(re.search(rf"\b{re.escape(alias)}\b", question_lower) for alias in aliases):
+                status_filter = f'status="{status_code}"'
+                break
 
-        if any(alias in question_lower for alias in aliases):
-            filters.append(f'status="{status_code}"')
-            break
-
-    if status_match:
-        filters.append(
-            f'status="{status_match.group(1).upper()}"'
-        )
+    if status_filter:
+        filters.append(status_filter)
 
     elif object_name == "MXAPIWO" and work_order_status_from_question(question):
         operator, wo_status = work_order_status_from_question(question)
@@ -2787,18 +2984,43 @@ def maximo_collection_where(question, object_name):
     elif object_name == "MXAPIWO" and work_order_pending_requested(question):
         filters.append(work_order_pending_where())
 
-    else:
-        # Friendly shorthand for common Maximo lifecycle states.
-        state_match = re.search(
-            r"\b(active|inactive|operating|decommissioned)\s+only\b",
-            question or "",
-            re.IGNORECASE
-        )
+    elif object_name == "MXAPIWO" and re.search(r"\bopen\b", question_lower):
+        filters.append(OPEN_WO_WHERE)
 
-        if state_match:
+    elif object_name == "MXAPISR" and re.search(r"\b(open|outstanding|unresolved)\b", question_lower):
+        filters.append(OPEN_SR_WHERE)
+
+    else:
+        # Lifecycle states written in plain words ("operating assets",
+        # "active PMs", "decommissioned assets"). "inactive" before "active".
+        state_match = re.search(
+            r"\b(inactive|active|operating|decommissioned|not\s+ready|broken)\b",
+            question_lower,
+        )
+        if state_match and object_name in STATE_FILTERABLE_OBJECTS:
             filters.append(
-                f'status="{state_match.group(1).upper()}"'
+                f'status="{re.sub(r"\s+", " ", state_match.group(1)).upper()}"'
             )
+
+    # Work type and urgency words for work orders.
+    if object_name == "MXAPIWO":
+        if re.search(r"\bemergenc(?:y|ies)\b", question_lower):
+            filters.append('worktype="EM"')
+        elif re.search(r"\bcorrective\b", question_lower):
+            filters.append('worktype="CM"')
+        if not any(f.startswith("wopriority") for f in filters) and re.search(
+            r"\b(?:high|highest|top|urgent|critical)[\s-]+priority\b", question_lower
+        ):
+            filters.append("wopriority=1")
+
+    # "work orders for asset 11430", "PMs on asset 11430".
+    if object_name in ("MXAPIWO", "MXAPIPM", "MXAPISR"):
+        asset_match = re.search(
+            r"\b(?:for|on|of|against)\s+asset\s*(?:number|no\.?|#)?\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
+            question or "", re.IGNORECASE,
+        )
+        if asset_match:
+            filters.append(f'assetnum="{asset_match.group(1).upper()}"')
 
     # ---------------------------------------------------------
     # LOCATION FILTER
@@ -3114,87 +3336,29 @@ def maximo_asset_location_request(question):
 def get_maximo_assets_by_location_answer(question):
     """Answer asset-by-location questions straight from Maximo, without LLM guesswork.
 
-    - With a location code: exact total plus a list of the matching assets.
-    - Without one: every asset is paged through and counted per location.
+    - With a location code: exact total plus a table of the matching assets.
+    - Without one: assets counted per location by Maximo (server-side group-by).
     """
 
-    # maximo_collection_where already adds the site filter for assets, and
-    # also keeps the location/status filters (the old code dropped those
-    # whenever a site was mentioned).
     where = maximo_collection_where(question, "MXAPIASSET")
-    site_id = maximo_site_id(question)
-
     location_code = maximo_location_code(question)
-    scope = f" at location {location_code.upper()}" if location_code else ""
-    if site_id:
-        scope += f" (site {site_id})"
-
     print("ASSET WHERE:", where)
-    print("SITE:", site_id)
 
     try:
         total = get_object_count("MXAPIASSET", where=where)
-
         if location_code:
             if maximo_collection_count_requested(question):
-                return f"Maximo has {total} asset(s){scope}."
+                return count_answer("assets", total, where)
             if not total:
-                return f"Maximo has no assets{scope}."
-        
+                return f"No assets match this request.\n\n_Filter: {describe_where(where)}._"
             limit = maximo_collection_page_size(question, default=100)
-            result = get_object(
-                "MXAPIASSET",
-                page_size=limit,
-                where=where,
-                select="assetnum,description,status,location,siteid"
-            )
-            records = result.get("member", [])
-            lines = [
-                f"Maximo has {total} asset(s){scope}."
-                + (f" Showing the first {len(records)}:" if total > len(records) else "")
-            ]
-            for record in records:
-                detail = str(record.get("assetnum") or "Asset")
-                if record.get("description"):
-                    detail += f": {record['description']}"
-                extras = [
-                    str(value) for value in (
-                        record.get("status"),
-                        f"Site {record['siteid']}" if record.get("siteid") else None
-                    ) if value
-                ]
-                if extras:
-                    detail += f" ({'; '.join(extras)})"
-                lines.append(f"- {detail}")
-            return "\n".join(lines)
+            asset_select = "assetnum,description,status,location,siteid,assettype"
+            records = get_object(
+                "MXAPIASSET", page_size=limit, where=where, select=asset_select,
+            ).get("member", [])
+            return list_answer("MXAPIASSET", records, total=total, where=where, select=asset_select)
 
-        # No specific location: count assets per location across all pages.
-        counts = {}
-        scanned = 0
-        truncated = False
-        page_number = 1
-        max_pages = 100  # 100 pages x 100 records = 10,000 assets
-        while True:
-            result = get_object(
-                "MXAPIASSET",
-                page_size=100,
-                where=where,
-                page_number=page_number,
-                select="assetnum,location"
-            )
-            records = result.get("member", [])
-            for record in records:
-                key = str(record.get("location") or "").strip() or "(no location)"
-                counts[key] = counts.get(key, 0) + 1
-                scanned += 1
-            next_number = _next_page_number(result, page_number)
-            if next_number is None or not records:
-                break
-            if page_number >= max_pages:
-                truncated = True
-                break
-            page_number = next_number
-
+        groups = group_count("MXAPIASSET", "location", where=where, limit=50)
     except MaximoConfigurationError:
         return "Maximo is not configured. Set MAXIMO_API_KEY in .env."
     except ValueError as error:
@@ -3204,108 +3368,24 @@ def get_maximo_assets_by_location_answer(question):
         return f"Maximo rejected the API query (HTTP {status_code})."
     except requests.RequestException:
         return "The Maximo API request failed."
-    except RuntimeError as error:
-        return f"Unable to read all Maximo assets: {error}."
 
-    if not counts:
-        return "Maximo returned no assets."
-
-    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0].casefold()))
-    header = f"Maximo has {total} asset(s) across {len(ranked)} location(s)"
-    if truncated:
-        header = (
-            f"Counted the first {scanned} of {total} asset(s) across "
-            f"{len(ranked)} location(s); the rest were not scanned"
-        )
-    lines = [header + ":"]
-    for name, count in ranked[:50]:
-        lines.append(f"- {name}: {count}")
-    if len(ranked) > 50:
-        lines.append(f"...and {len(ranked) - 50} more location(s).")
-    return "\n".join(lines)
+    if not total:
+        return f"No assets match this request.\n\n_Filter: {describe_where(where)}._"
+    rows = [[loc, f"{count:,}", f"{100 * count / total:.0f}%"] for loc, count in groups]
+    rest = total - sum(count for _, count in groups)
+    if rest > 0:
+        rows.append(["Other locations / no location", f"{rest:,}", f"{100 * rest / total:.0f}%"])
+    return "\n".join([
+        f"**Assets by location** — {total:,} in total (top {len(groups)} locations)",
+        "",
+        f"_Filter: {describe_where(where)}._",
+        "",
+        markdown_table(["Location", "Assets", "Share"], rows, right_align=(1, 2)),
+    ])
 
 
 def get_monthly_work_order_trend():
-
-    monthly_counts = Counter()
-
-    page_number = 1
-
-    while True:
-
-        result = get_object(
-            "MXAPIWO",
-            page_size=100,
-            page_number=page_number,
-            select="wonum,reportdate"
-        )
-
-        records = result.get("member", [])
-
-        if not records:
-            break
-
-        for record in records:
-
-            reportdate = record.get("reportdate")
-
-            if not reportdate:
-                continue
-
-            try:
-
-                dt = datetime.fromisoformat(
-                    reportdate.replace("Z", "+00:00")
-                )
-
-                month_key = dt.strftime("%Y-%m")
-
-                monthly_counts[month_key] += 1
-
-            except Exception:
-                continue
-
-        if len(records) < 100:
-            break
-
-        page_number += 1
-
-    if not monthly_counts:
-        return "No work-order trend data found."
-
-    sorted_months = sorted(
-        monthly_counts.items()
-    )
-
-    lines = [
-        "Monthly Work Order Trend",
-        ""
-    ]
-
-    for month, count in sorted_months:
-        lines.append(
-            f"{month}: {count}"
-        )
-
-    first_count = sorted_months[0][1]
-    last_count = sorted_months[-1][1]
-
-    if last_count > first_count:
-        trend = "Increasing"
-    elif last_count < first_count:
-        trend = "Decreasing"
-    else:
-        trend = "Stable"
-
-    lines.extend([
-        "",
-        f"Trend: {trend}",
-        f"First Month: {first_count}",
-        f"Latest Month: {last_count}"
-    ])
-
-    return "\n".join(lines)
-
+    return analytics.monthly_work_order_trend()
 
 
 def maximo_document_download_requested(question):
@@ -3589,11 +3669,9 @@ def build_spreadsheet_answer(question):
 def clear_conversation_memory():
     """Clear the in-memory summary and recent turns."""
 
-    global _MESSAGES_SINCE_SUMMARY
-
     RECENT_MESSAGES.clear()
     core.CHAT_SUMMARY = ""
-    _MESSAGES_SINCE_SUMMARY = 0
+    core.current_session().messages_since_summary = 0
 
 
 def format_maximo_record_block(
@@ -3604,21 +3682,40 @@ def format_maximo_record_block(
     status=None,
     fields=(),
 ):
-    """Format one Maximo record in a consistent vertical layout.
+    """Format one Maximo record as a titled Field | Value table.
 
     All resource-specific answer functions use this shared layout so identifiers,
     descriptions, status, and remaining fields appear in a predictable order.
     ``fields`` is an iterable of (label, value) pairs.
     """
-    lines = [f"{resource_label}: {identifier}"]
-    if description not in (None, ""):
-        lines.append(f"Description: {description}")
-    if status not in (None, ""):
-        lines.append(f"Status: {status}")
-    for label, value in fields:
-        if value not in (None, ""):
-            lines.append(f"{label}: {value}")
-    return "\n".join(lines)
+    return record_card(
+        f"{resource_label} {identifier}",
+        [("Description", description), ("Status", status), *fields],
+    )
+
+
+RESOURCE_DISPLAY_NAMES = {
+    "work_order": "Work order",
+    "asset": "Asset",
+    "contract": "Contract",
+    "tool": "Tool",
+    "item": "Item",
+    "purchase order": "Purchase order",
+    "po": "Purchase order",
+    "location": "Location",
+    "person": "Person",
+    "pm": "PM",
+    "master pm": "Master PM",
+    "sr": "Service request",
+    "service request": "Service request",
+    "pr": "Purchase requisition",
+    "purchase requisition": "Purchase requisition",
+}
+
+
+def _not_found(resource, identifier):
+    label = RESOURCE_DISPLAY_NAMES.get(resource, str(resource).replace("_", " ").capitalize())
+    return f"{label} **{identifier}** was not found in Maximo."
 
 
 def get_maximo_work_order_answer(wonum):
@@ -3645,10 +3742,7 @@ def get_maximo_work_order_answer(wonum):
         return "The Maximo API request failed."
 
     if not result.get("member"):
-        return (
-            "Total Records: 0\n"
-            f"No Maximo record was found for work order {wonum}."
-        )
+        return _not_found("work_order", wonum)
 
     record = result["member"][0]
     status = record.get("status_description") or record.get("status")
@@ -3662,27 +3756,22 @@ def get_maximo_work_order_answer(wonum):
         ("Scheduled finish", record.get("schedfinish")),
         ("Supervisor", record.get("supervisor")),
     )
-    lines = format_maximo_record_block(
-        "Work Order",
-        "Work Order",
+    lines = [format_maximo_record_block(
+        "Work order",
+        "Work order",
         record.get("wonum", wonum),
         description=record.get("description"),
         status=status,
         fields=fields,
-    ).split("\n")
+    )]
 
     tasks = record.get("woactivity", [])
     if tasks:
-        lines.extend(["", "Tasks:"])
-        for task in tasks:
-            task_id = task.get("taskid", "Unknown")
-            task_desc = task.get("description", "No description")
-            task_status = task.get("status_description") or task.get("status", "No status")
-            lines.extend([
-                f"Task: {task_id}",
-                f"  Description: {task_desc}",
-                f"  Status: {task_status}",
-            ])
+        lines.extend(["", "**Tasks**", "", records_table(tasks, [
+            ("Task", "taskid"),
+            ("Description", "description"),
+            ("Status", lambda t: t.get("status_description") or t.get("status")),
+        ])])
     return "\n".join(lines)
 
 
@@ -3700,7 +3789,7 @@ def get_maximo_asset_answer(assetnum):
         return "The Maximo API request failed."
 
     if not result.get("member"):
-        return f"No Maximo record was found for asset {assetnum}."
+        return _not_found("asset", assetnum)
 
     record = result["member"][0]
     status = record.get("status_description") or record.get("status")
@@ -3748,7 +3837,7 @@ def get_maximo_reference_answer(resource, identifier):
         return "The Maximo API request failed."
 
     if not result.get("member"):
-        return f"No Maximo record was found for {resource} {identifier}."
+        return _not_found(resource, identifier)
 
     record = result["member"][0]
     identifier_value = record.get(config["identifier"], identifier)
@@ -3766,7 +3855,7 @@ def get_maximo_reference_answer(resource, identifier):
         if value not in (None, "", status, description):
             fields.append((label, value))
     return format_maximo_record_block(
-        resource.title().replace("_", " "),
+        RESOURCE_DISPLAY_NAMES.get(resource, resource.replace("_", " ").capitalize()),
         config["identifier"].replace("_", " ").title(),
         identifier_value,
         description=description,
@@ -3776,104 +3865,49 @@ def get_maximo_reference_answer(resource, identifier):
 
 
 def get_kpi_answer(kpi_name):
+    """Look up a Maximo KPI by name (KPI-8) or by its description (PM Performance)."""
 
     try:
-
-        result = get_object(
-            "MXAPIKPIMAIN",
-            page_size=100
-        )
-
+        records = get_object("MXAPIKPIMAIN", page_size=100).get("member", [])
     except Exception as error:
+        return _maximo_error_text(error) or f"KPI lookup failed: {error}"
 
-        return f"KPI lookup failed: {error}"
+    def norm(value):
+        return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
 
-    records = result.get("member", [])
-
+    wanted = norm(kpi_name)
     matches = []
+    for rule in (
+        lambda r: norm(r.get("kpiname")) == wanted,
+        lambda r: norm(r.get("description")) == wanted,
+        lambda r: wanted and (wanted in norm(r.get("kpiname")) or wanted in norm(r.get("description"))),
+    ):
+        matches = [r for r in records if rule(r)]
+        if matches:
+            break
+    if not matches:
+        return f"No KPI matches “{kpi_name}”. Ask `show KPI` to see all KPIs."
 
-    normalized_kpi = re.sub(
-        r"[^a-z0-9]",
-        "",
-        kpi_name.lower()
-    )
-
-    # Exact normalized match
-    for record in records:
-
-        name = str(
-            record.get("kpiname", "")
-        )
-
-        normalized_name = re.sub(
-            r"[^a-z0-9]",
+    if len(matches) > 1:
+        return "\n".join([
+            f"**{len(matches)} KPIs match “{kpi_name}”**",
             "",
-            name.lower()
-        )
-
-        if normalized_name == normalized_kpi:
-            matches.append(record)
-
-    # Partial normalized match
-    if not matches:
-
-        for record in records:
-
-            name = str(
-                record.get("kpiname", "")
-            )
-
-            normalized_name = re.sub(
-                r"[^a-z0-9]",
-                "",
-                name.lower()
-            )
-
-            if normalized_kpi in normalized_name:
-                matches.append(record)
-
-    if not matches:
-        return f"No KPI found matching '{kpi_name}'."
+            records_table(matches, LIST_COLUMNS["MXAPIKPIMAIN"][1]),
+        ])
 
     record = matches[0]
-
-    lines = []
-
-    lines.append(
-        f"KPI: {record.get('kpiname', kpi_name)}"
-    )
-
-    DISPLAY_FIELDS = {
-        "description": "Description",
-        "lastkpivalue": "Last KPI Value",
-        "kpivalue": "Current KPI Value",
-        "targetvalue": "Target",
-        "alertmin": "Alert Min",
-        "alertmax": "Alert Max",
-        "cautionmin": "Caution Min",
-        "cautionmax": "Caution Max",
-        "owner": "Owner",
-        "realtime": "Real-time",
-        "format": "Format",
-        "ispublic": "Is Public",
-        "trendenabled": "Trend Enabled"
-    }
-
-    for field, label in DISPLAY_FIELDS.items():
-
-        value = record.get(field)
-
-        if value in (None, ""):
-            continue
-
-        if isinstance(value, bool):
-            value = "Yes" if value else "No"
-
-        lines.append(
-            f"{label}: {value}"
-        )
-
-    return "\n\n".join(lines)
+    return record_card(f"KPI {record.get('kpiname', kpi_name)}", [
+        ("Description", record.get("description")),
+        ("Current value", record.get("kpivalue")),
+        ("Last value", record.get("lastkpivalue")),
+        ("Target", record.get("target") if record.get("target") is not None else record.get("targetvalue")),
+        ("Caution range", " – ".join(str(v) for v in (record.get("cautionmin"), record.get("cautionmax"))
+                                     if v is not None) or None),
+        ("Alert range", " – ".join(str(v) for v in (record.get("alertmin"), record.get("alertmax"))
+                                   if v is not None) or None),
+        ("Last calculated", record.get("lastkpidate")),
+        ("Owner", record.get("owner")),
+    ])
 
 
 def get_maximo_object_answer(object_name, identifier_field, identifier):
@@ -3956,6 +3990,9 @@ def maximo_collection_request_options(question, object_name):
     }
 
 
+TOOL_SUMMARY_LIMIT = 50
+
+
 def get_maximo_collection_answer(
     object_name,
     page_size=10,
@@ -3984,13 +4021,18 @@ def get_maximo_collection_answer(
                 "MXAPIPM": "preventive maintenance",
                 "MXAPIMASTERPM": "master preventive maintenance",
             }
+            resource_names.update({"MXAPISR": "service requests", "MXAPIPR": "purchase requisitions",
+                                   "MXAPIPM": "PMs", "MXAPISITE": "sites"})
             resource_name = resource_names.get(object_name, "records")
-            return f"Maximo returned {total} {resource_name} matching your query."
+            return count_answer(resource_name, total, where)
+        if summarize_tools:
+            # The summary describes a sample of TOOL_SUMMARY_LIMIT records; fetch that many.
+            page_size = max(page_size, TOOL_SUMMARY_LIMIT)
         result = get_object(
             object_name,
             page_size=page_size,
             where=where,
-            select=select,
+            select=list_select(object_name, select),
             order_by=order_by
         )
     except MaximoConfigurationError:
@@ -4005,7 +4047,7 @@ def get_maximo_collection_answer(
 
     records = result.get("member", [])
     if not records:
-        return f"Maximo returned no records for {object_name}."
+        return f"No {LIST_COLUMNS.get(object_name, (object_name,))[0].lower()} match this request.\n\n_Filter: {describe_where(where)}._"
 
 
     if object_name == "MXAPITOOLINV":
@@ -4013,441 +4055,38 @@ def get_maximo_collection_answer(
             return build_tool_inventory_summary(records)
         return build_tool_inventory_list(records, detailed=detailed)
 
-    if object_name == "MXAPICONTRACT":
-        lines = []
-        contract_type = maximo_contract_type(question or "")
-        heading = f"{contract_type.title()} Contracts" if contract_type else "Contracts"
-        lines.append(f"{heading}: {len(records)} record(s)")
-        for record in records:
-            status = record.get("status_description") or record.get("status")
-            fields = (
-                ("Company", record.get("vendor")),
-                ("Site", record.get("siteid")),
-                ("Start Date", record.get("startdate")),
-                ("End Date", record.get("enddate")),
-                ("Total Cost", record.get("totalcost")),
-            )
-            lines.append(
-                format_maximo_record_block(
-                    "Contract",
-                    "Contract",
-                    record.get("contractnum", "Unknown"),
-                    description=record.get("description"),
-                    status=status,
-                    fields=fields,
-                )
-            )
-        return "\n\n".join(lines)
+    try:
+        total = get_object_count(object_name, where=where)
+    except Exception as error:  # noqa: BLE001 - the list is still useful without a total
+        print(f"[Collection] count failed: {type(error).__name__}")
+        total = None
+    return list_answer(object_name, records, total=total, where=where,
+                       select=list_select(object_name, select), order_by=order_by)
 
-    resource_labels = {
-        "MXAPIWO": ("Work Order", "wonum"),
-        "MXAPIASSET": ("Asset", "assetnum"),
-        "MXAPIPO": ("Purchase Order", "ponum"),
-        "MXAPICONTRACT": ("Contract", "contractnum"),
-        "MXAPIITEM": ("Item", "itemnum"),
-        "MXAPILOCATIONS": ("Location", "location"),
-        "MXAPIPERSON": ("Person", "personid"),
-        "MXAPIPM": ("Preventive Maintenance", "pmnum"),
-        "MXAPIMASTERPM": ("Master Preventive Maintenance", "masterpmnum"),
-    }
-    resource_label, primary_identifier = resource_labels.get(
-        object_name, (object_name.replace("MXAPI", "").replace("MX", "").title(), "")
-    )
-    identifier_fields = (
-        primary_identifier, "wonum", "assetnum", "contractnum", "ponum",
-        "itemnum", "location", "personid", "pmnum", "masterpmnum",
-    )
-    lines = [f"{resource_label}s: {len(records)} record(s)"]
-    for record in records:
-        identity_field = next(
-            (field for field in identifier_fields if field and record.get(field) not in (None, "")),
-            None,
-        )
-        identity = record.get(identity_field) if identity_field else "Record"
-        description = (
-            record.get("description")
-            or record.get("record_descriptor")
-            or record.get("description_longdescription")
-        )
-        status = record.get("status_description") or record.get("status")
-        ordered_fields = (
-            ("Priority", record.get("wopriority")),
-            ("Work Type", record.get("worktype")),
-            ("Site", record.get("siteid")),
-            ("Location", record.get("location")),
-            ("Asset", record.get("assetnum")),
-            ("Vendor", record.get("vendor")),
-            ("Organization", record.get("orgid")),
-            ("Item Type", record.get("itemtype")),
-            ("Start Date", record.get("startdate") or record.get("schedstart")),
-            ("End Date", record.get("enddate") or record.get("schedfinish")),
-        )
-        lines.append(
-            format_maximo_record_block(
-                resource_label,
-                (identity_field or "Identifier").replace("_", " ").title(),
-                identity,
-                description=description,
-                status=status,
-                fields=ordered_fields,
-            )
-        )
-    return "\n\n".join(lines)
 
 def get_asset_360(assetnum):
-
-    # -----------------------------
-    # Asset Details
-    # -----------------------------
-
-    asset_result = get_asset(assetnum)
-
-    members = asset_result.get("member", [])
-
-    if not members:
-        return f"Asset {assetnum} not found."
-
-    asset = members[0]
-
-    description = asset.get("description", "")
-    status = asset.get("status", "")
-    location = asset.get("location", "")
-    siteid = asset.get("siteid", "")
-
-    # -----------------------------
-    # Work Orders
-    # -----------------------------
-
-    wo_counter = {
-        "open": 0,
-        "completed": 0,
-        "emergency": 0
-    }
-
-    page_number = 1
-
-    while True:
-
-        result = get_object(
-            "MXAPIWO",
-            page_size=100,
-            page_number=page_number,
-            where=f'assetnum="{assetnum}"',
-            select=(
-                "wonum,status,"
-                "worktype"
-            )
-        )
-
-        records = result.get("member", [])
-
-        if not records:
-            break
-
-        for row in records:
-
-            status_code = (
-                row.get("status") or ""
-            ).upper()
-
-            if status_code in [
-                "COMP",
-                "CLOSE"
-            ]:
-                wo_counter["completed"] += 1
-
-            else:
-                wo_counter["open"] += 1
-
-            if row.get("worktype") == "EM":
-                wo_counter["emergency"] += 1
-
-        if len(records) < 100:
-            break
-
-        page_number += 1
-
-    # -----------------------------
-    # PM Count
-    # -----------------------------
-
-    pm_count = get_object_count(
-        "MXAPIPM",
-        where=f'assetnum="{assetnum}"'
-    )
-
-    # -----------------------------
-    # Risk Score
-    # -----------------------------
-
-    risk_score = (
-        wo_counter["open"]
-        + (wo_counter["emergency"] * 3)
-        + pm_count
-    )
-
-    if risk_score >= 50:
-        risk = "CRITICAL"
-
-    elif risk_score >= 25:
-        risk = "HIGH"
-
-    elif risk_score >= 10:
-        risk = "MEDIUM"
-
-    else:
-        risk = "LOW"
-
-    return "\n".join([
-        "ASSET 360 VIEW",
-        "",
-        f"Asset: {assetnum}",
-        f"Description: {description}",
-        f"Status: {status}",
-        f"Site: {siteid}",
-        f"Location: {location}",
-        "",
-        "Maintenance Overview",
-        f"Open Work Orders: {wo_counter['open']}",
-        f"Completed Work Orders: {wo_counter['completed']}",
-        f"Emergency Work Orders: {wo_counter['emergency']}",
-        f"PM Count: {pm_count}",
-        "",
-        f"Risk Level: {risk}",
-        f"Risk Score: {risk_score}"
-    ])
+    return analytics.asset_360(assetnum)
 
 
 def get_site_with_most_assets():
+    return analytics.ranking_answer("site_assets")
 
-    counts = Counter()
 
-    page_number = 1
+def _pm_counts_by_asset(limit=10):
+    """Top assets by PM records, counted server-side by Maximo (group-by).
 
-    while True:
+    Returns a Counter so callers can keep using most_common().
+    """
 
-        result = get_object(
-            "MXAPIASSET",
-            page_size=100,
-            page_number=page_number,
-            select="assetnum,siteid"
-        )
-
-        records = result.get("member", [])
-
-        for record in records:
-
-            siteid = record.get("siteid")
-
-            if siteid:
-                counts[siteid] += 1
-
-        if len(records) < 100:
-            break
-
-        page_number += 1
-
-    if not counts:
-        return "No assets with site information found."
-
-    top_site, asset_count = counts.most_common(1)[0]
-
-    lines = [
-        f"Site with most assets: {top_site}",
-        f"Assets: {asset_count}",
-        "",
-        "Top 10 Sites:"
-    ]
-
-    for site, count in counts.most_common(10):
-        lines.append(
-            f"- {site}: {count}"
-        )
-
-    return "\n".join(lines)
+    return Counter(dict(group_count("MXAPIPM", "assetnum", limit=limit)))
 
 
 def get_asset_with_most_pms():
+    return analytics.ranking_answer("asset_pms")
 
-    counts = Counter()
-
-    page_number = 1
-
-    while True:
-
-        result = get_object(
-            "MXAPIPM",
-            page_size=100,
-            page_number=page_number,
-            select="pmnum,assetnum"
-        )
-
-        records = result.get("member", [])
-
-        for record in records:
-
-            assetnum = record.get("assetnum")
-
-            if assetnum:
-                counts[assetnum] += 1
-
-        if len(records) < 100:
-            break
-
-        page_number += 1
-
-    if not counts:
-        return "No PMs linked to assets were found."
-
-    top_asset, pm_count = counts.most_common(1)[0]
-
-    description = ""
-
-    try:
-        asset_result = get_asset(top_asset)
-
-        members = asset_result.get("member", [])
-
-        if members:
-            description = members[0].get(
-                "description",
-                ""
-            )
-
-    except Exception as error:
-        print(
-            "Could not fetch asset description:",
-            error
-        )
-
-    lines = [
-        "Asset with Most PMs",
-        "",
-        f"Asset Number: {top_asset}",
-        f"Description: {description or 'N/A'}",
-        f"PM Count: {pm_count}",
-        "",
-        "Top 10 Assets:"
-    ]
-
-    for asset, count in counts.most_common(10):
-        lines.append(
-            f"- {asset}: {count}"
-        )
-
-    return "\n".join(lines)
 
 def get_maintenance_hotspots():
-
-    locations = {}
-
-    page_number = 1
-
-    while True:
-
-        result = get_object(
-            "MXAPIWO",
-            page_size=100,
-            page_number=page_number,
-            where=(
-                'status!="COMP" '
-                'and status!="CLOSE" '
-                'and status!="CAN"'
-            ),
-            select=(
-                "wonum,location,status,"
-                "wopriority,worktype"
-            )
-        )
-
-        records = result.get("member", [])
-
-        if not records:
-            break
-
-        for record in records:
-
-            location = (
-                record.get("location")
-                or "UNKNOWN"
-            )
-
-            if location not in locations:
-
-                locations[location] = {
-                    "pending": 0,
-                    "priority1": 0,
-                    "emergency": 0
-                }
-
-            locations[location]["pending"] += 1
-
-            if str(record.get("wopriority")) == "1":
-                locations[location]["priority1"] += 1
-
-            if record.get("worktype") == "EM":
-                locations[location]["emergency"] += 1
-
-        if len(records) < 100:
-            break
-
-        page_number += 1
-
-    scored = []
-
-    for location, stats in locations.items():
-
-        score = (
-            stats["pending"] * 1
-            + stats["priority1"] * 5
-            + stats["emergency"] * 3
-        )
-
-        scored.append(
-            (
-                location,
-                score,
-                stats
-            )
-        )
-
-    scored.sort(
-        key=lambda x: x[1],
-        reverse=True
-    )
-
-    if not scored:
-        return "No maintenance hotspots found."
-
-    lines = [
-        "Maintenance Hotspots",
-        ""
-    ]
-
-    for rank, (
-        location,
-        score,
-        stats
-    ) in enumerate(scored[:10], start=1):
-
-        lines.extend([
-            f"{rank}. {location}",
-            f"   Hotspot Score: {score}",
-            f"   Pending WOs: {stats['pending']}",
-            f"   Priority 1 WOs: {stats['priority1']}",
-            f"   Emergency WOs: {stats['emergency']}",
-            ""
-        ])
-
-    top_location, top_score, _ = scored[0]
-
-    lines.extend([
-        "Highest Attention Area",
-        f"Location: {top_location}",
-        f"Risk Score: {top_score}"
-    ])
-
-    return "\n".join(lines)
+    return analytics.maintenance_hotspots()
 
 
 def get_maintenance_focus_recommendations():
@@ -4563,290 +4202,38 @@ def get_sr(ticketid, select=None):
 
 
 def get_maintenance_dashboard():
+    """Maintenance KPIs plus top assets by work orders and by PMs, as tables."""
 
-    lines = [
-        "MAINTENANCE DASHBOARD",
-        ""
-    ]
-
-    # Assets
-    assets = get_object_count("MXAPIASSET")
-
-    # PMs
-    pms = get_object_count("MXAPIPM")
-
-    # Open work orders
-    open_wos = get_object_count(
-        "MXAPIWO",
-        where=(
-            'status!="COMP" '
-            'and status!="CLOSE" '
-            'and status!="CAN"'
-        )
-    )
-
-    # Priority 1 work orders
-    priority1 = get_object_count(
-        "MXAPIWO",
-        where="wopriority=1"
-    )
-
-    # Emergency work orders
-    emergency = get_object_count(
-        "MXAPIWO",
-        where='worktype="EM"'
-    )
-
-    lines.extend([
-        f"Assets: {assets:,}",
-        f"Open Work Orders: {open_wos:,}",
-        f"Priority 1 Work Orders: {priority1:,}",
-        f"Emergency Work Orders: {emergency:,}",
-        f"Active PMs: {pms:,}",
-        ""
-    ])
-
-    # Top Asset
-    try:
-        lines.extend([
-            "Top Asset by Work Orders",
-            get_asset_with_most_work_orders(),
-            ""
-        ])
-    except:
-        pass
-
-    # Top PM Asset
-    try:
-        lines.extend([
-            "Top Asset by PM Count",
-            get_asset_with_most_pms(),
-            ""
-        ])
-    except:
-        pass
-
-    return "\n".join(lines)
+    return maintenance_dashboard()
 
 
 def get_work_order_status_breakdown():
-    statuses = [
-        "WAPPR",
-        "APPR",
-        "INPRG",
-        "COMP",
-        "CLOSE",
-        "CAN"
-    ]
+    return analytics.status_breakdown("MXAPIWO", "Work orders")
 
-    try:
-        lines = ["Work Orders by Status:"]
 
-        total = 0
+def _work_order_counts_by_asset(limit=10):
+    """Top assets by work orders (all time), counted server-side by Maximo (group-by).
 
-        for status in statuses:
+    Returns a Counter so callers can keep using most_common().
+    """
 
-            count = get_object_count(
-                "MXAPIWO",
-                where=f'status="{status}"'
-            )
-
-            total += count
-
-            lines.append(
-                f"- {status}: {count}"
-            )
-
-        # Work orders in any status not listed above (WSCH, WMATL, ...) used to
-        # be silently dropped from the breakdown.
-        grand_total = get_object_count("MXAPIWO")
-        other = grand_total - total
-        if other > 0:
-            lines.append(f"- Other statuses: {other}")
-
-        lines.append("")
-        lines.append(
-            f"Total work orders: {max(grand_total, total)}"
-        )
-
-        return "\n".join(lines)
-
-    except Exception as error:
-        return f"Unable to retrieve work order status breakdown: {error}"
+    return Counter(dict(group_count("MXAPIWO", "assetnum", limit=limit)))
 
 
 def get_asset_with_most_work_orders():
+    return analytics.ranking_answer("asset_work_orders")
 
-    counts = Counter()
-
-    page_number = 1
-
-    while True:
-
-        result = get_object(
-            "MXAPIWO",
-            page_size=100,
-            page_number=page_number,
-            select="assetnum"
-        )
-
-        records = result.get("member", [])
-
-        for record in records:
-
-            assetnum = record.get("assetnum")
-
-            if assetnum:
-                counts[assetnum] += 1
-
-        next_number = _next_page_number(
-            result,
-            page_number
-        )
-
-        if next_number is None:
-            break
-
-        page_number = next_number
-
-    if not counts:
-        return "No work orders with assets found."
-
-    top_asset, count = counts.most_common(1)[0]
-
-    lines = [
-        f"Asset with most work orders: {top_asset}",
-        f"Work Orders: {count}",
-        "",
-        "Top 10 Assets:"
-    ]
-
-    for asset, wo_count in counts.most_common(10):
-        lines.append(
-            f"- {asset}: {wo_count}"
-        )
-
-    return "\n".join(lines)
 
 def get_vendor_with_most_contracts():
-
-    counts = Counter()
-
-    page_number = 1
-
-    while True:
-
-        result = get_object(
-            "MXAPICONTRACT",
-            page_size=100,
-            page_number=page_number,
-            select="contractnum,vendor"
-        )
-
-        records = result.get("member", [])
-
-        for record in records:
-
-            vendor = record.get("vendor")
-
-            if vendor:
-                counts[vendor] += 1
-
-        if len(records) < 100:
-            break
-
-        page_number += 1
-
-    if not counts:
-        return "No contract vendors found."
-
-    top_vendor, contract_count = counts.most_common(1)[0]
-
-    lines = [
-        f"Vendor with most contracts: {top_vendor}",
-        f"Contracts: {contract_count}",
-        "",
-        "Top 10 Vendors:"
-    ]
-
-    for vendor, count in counts.most_common(10):
-        lines.append(
-            f"- {vendor}: {count}"
-        )
-
-    return "\n".join(lines)
-
+    return analytics.ranking_answer("vendor_contracts")
 
 
 def get_site_with_most_work_orders():
-
-    counts = Counter()
-
-    page_number = 1
-
-    while True:
-
-        result = get_object(
-            "MXAPIWO",
-            page_size=100,
-            page_number=page_number,
-            select="wonum,siteid"
-        )
-
-        records = result.get("member", [])
-
-        for record in records:
-
-            siteid = record.get("siteid")
-
-            if siteid:
-                counts[siteid] += 1
-
-        if len(records) < 100:
-            break
-
-        page_number += 1
-
-    if not counts:
-        return "No work orders with site information found."
-
-    top_site, count = counts.most_common(1)[0]
-
-    lines = [
-        f"Site with most work orders: {top_site}",
-        f"Work Orders: {count}",
-        "",
-        "Top 10 Sites:"
-    ]
-
-    for site, wo_count in counts.most_common(10):
-        lines.append(
-            f"- {site}: {wo_count}"
-        )
-
-    return "\n".join(lines)
+    return analytics.ranking_answer("site_work_orders")
 
 
 def compare_sites_assets(site1, site2):
-
-    count1 = get_object_count(
-        "MXAPIASSET",
-        where=f'siteid="{site1}"'
-    )
-
-    count2 = get_object_count(
-        "MXAPIASSET",
-        where=f'siteid="{site2}"'
-    )
-
-    return f"""
-Asset Comparison
-
-{site1}: {count1:,} assets
-{site2}: {count2:,} assets
-
-Difference: {abs(count1 - count2):,} assets
-"""
+    return analytics.compare_sites("MXAPIASSET", "Assets", [site1, site2])
 
 
 def maintenance_hotspots_requested(question):
@@ -4873,13 +4260,19 @@ def maximo_summary_target(question):
     if object_query:
         return {"kind": "record", "object_query": object_query}
 
-    collection_object = maximo_collection_query(question)
-    if collection_object:
-        return {"kind": "collection", "object_name": collection_object}
+    # One named record ("summarize work order 1001") before the whole collection;
+    # checked the other way round, the record number was ignored.
+    wonum = maximo_work_order_number(question)
+    if wonum:
+        return {"kind": "reference", "resource": "work_order", "identifier": wonum}
 
     resource, identifier = maximo_reference(question)
     if resource:
         return {"kind": "reference", "resource": resource, "identifier": identifier}
+
+    collection_object = maximo_collection_query(question)
+    if collection_object:
+        return {"kind": "collection", "object_name": collection_object}
 
     if re.search(r"\b(summary|summarize|overview|describe)\b", question, re.IGNORECASE):
         object_name = maximo_download_object_requested(question)
@@ -5379,7 +4772,7 @@ def build_tool_inventory_summary(records):
     coverage_text = f" across {' and '.join(coverage)}" if coverage else ""
     summary = [
         f"Maximo returned {len(records)} tool records{coverage_text} in this "
-        "result (the request limit is 50 records)."
+        f"result (the request limit is {TOOL_SUMMARY_LIMIT} records)."
     ]
 
     if active_count > len(records) / 2:
@@ -5437,74 +4830,39 @@ def build_tool_inventory_list(records, detailed=False):
             groups.setdefault((identifier, description), []).append(record)
 
         blocks = []
+        status_of = lambda r: r.get("status_description") or r.get("status")  # noqa: E731
         for (identifier, description), items in groups.items():
-            lines = [f"Tool: {identifier}", f"Description: {description}"]
             item_types = {r.get("itemtype") for r in items if r.get("itemtype")}
+            rows = [("Description", description)]
             if len(item_types) == 1:
-                lines.append(f"Item type: {item_types.pop()}")
-
-            def place(record):
-                # "Label: value | Label: value" so the formatter can lay the
-                # places out as an aligned Site / Location / Status table.
-                cells = []
-                if record.get("siteid"):
-                    cells.append(f"Site: {record['siteid']}")
-                if record.get("location"):
-                    cells.append(f"Location: {record['location']}")
-                status = record.get("status_description") or record.get("status")
-                if status:
-                    cells.append(f"Status: {status}")
-                return " | ".join(cells) or "Location: N/A"
-
+                rows.append(("Item type", next(iter(item_types))))
             if len(items) == 1:
-                record = items[0]
-                status = record.get("status_description") or record.get("status")
-                for label, value in (
-                    ("Status", status),
-                    ("Site", record.get("siteid")),
-                    ("Location", record.get("location")),
-                ):
-                    if value not in (None, ""):
-                        lines.append(f"{label}: {value}")
+                rows += [("Status", status_of(items[0])), ("Site", items[0].get("siteid")),
+                         ("Location", items[0].get("location"))]
+                blocks.append(record_card(f"Tool {identifier}", rows))
             else:
-                lines.append(f"Available in {len(items)} places:")
-                lines.extend(f"- {place(record)}" for record in items)
-            blocks.append("\n".join(lines))
+                blocks.append("\n".join([
+                    record_card(f"Tool {identifier}", rows),
+                    "",
+                    f"**Stocked in {len(items)} places**",
+                    "",
+                    records_table(items, [("Site", "siteid"), ("Location", "location"), ("Status", status_of)]),
+                ]))
         return "\n\n".join(blocks)
 
-    lines = [
-        f"Tools returned by Maximo: {len(records)} "
-        "(request limit: 50 records)."
-    ]
-    for record in records:
-        identifier = record.get("itemnum") or record.get("toolnum") or "Tool"
-        description = (
-            record.get("description")
-            or record.get("record_descriptor")
-            or record.get("description_longdescription")
-        )
-        details = []
-        status = record.get("status_description") or record.get("status")
-        if status:
-            details.append(str(status))
-        if record.get("siteid"):
-            details.append(f"Site {record['siteid']}")
-        if record.get("location"):
-            details.append(f"Location {record['location']}")
-
-        # "Label: value | Label: value" bullets are rendered as an aligned
-        # table by answer_formatter.format_answer().
-        cells = [f"Tool: {identifier}"]
-        if description:
-            cells.append(f"Description: {str(description).replace('|', '/')}")
-        if status:
-            cells.append(f"Status: {status}")
-        if record.get("siteid"):
-            cells.append(f"Site: {record['siteid']}")
-        if record.get("location"):
-            cells.append(f"Location: {record['location']}")
-        lines.append("- " + " | ".join(cells))
-    return "\n".join(lines)
+    return "\n".join([
+        f"**Tools** — {len(records)} shown",
+        "",
+        records_table(records, [
+            ("Tool", lambda r: r.get("itemnum") or r.get("toolnum")),
+            ("Description", lambda r: r.get("description") or r.get("record_descriptor")),
+            ("Status", lambda r: r.get("status_description") or r.get("status")),
+            ("Site", "siteid"),
+            ("Location", "location"),
+        ]),
+        "",
+        "_Ask for a specific tool (e.g. `show purge tools`) or a site/location to narrow the list._",
+    ])
 
 
 def get_maximo_chat_answer(
@@ -5749,7 +5107,9 @@ def build_prompt(question):
     """Create the LLM prompt containing conversation and uploaded-file context."""
 
     resource, identifier = maximo_reference(question)
-    if resource or is_general_question(question):
+    if is_general_question(question):
+        file_context = ""
+    elif resource and not manuals_plus_maximo_requested(question, bool(SESSION_FILES)):
         file_context = ""
     else:
         file_context = build_file_context(question)
@@ -5771,7 +5131,7 @@ def build_prompt(question):
 
     is_maximo_lookup = bool(resource)
     conversation_summary = "" if is_maximo_lookup else core.CHAT_SUMMARY
-    recent_messages = [] if is_maximo_lookup else RECENT_MESSAGES
+    recent_messages = [] if is_maximo_lookup else list(RECENT_MESSAGES)
 
     file_context_label = (
         file_context
@@ -6088,17 +5448,15 @@ def get_maximo_contract_types_answer():
     if not contract_types:
         return "Maximo returned no contract types."
 
-    lines = ["Available Maximo contract types:"]
-    for code, description in sorted(
-        contract_types.items(),
-        key=lambda item: (item[1].casefold(), item[0].casefold())
-    ):
-        if description.casefold() == code.casefold():
-            lines.append(f"- {code}")
-        else:
-            lines.append(f"- {code}: {description}")
-
-    return "\n".join(lines)
+    rows = [
+        [code, description if description.casefold() != code.casefold() else "—"]
+        for code, description in sorted(contract_types.items(), key=lambda item: item[0].casefold())
+    ]
+    return "\n".join([
+        f"**Contract types** — {len(rows)} defined in Maximo",
+        "",
+        markdown_table(["Type", "Description"], rows),
+    ])
 
 
 
@@ -6146,7 +5504,7 @@ def _execute_pending_plan(message):
         )
     except Exception as error:
         # Keep the plan so the user can retry with another YES.
-        return f"Execution failed: {error}"
+        return action_failed(plan["tool"], f"{error}\n\nReply **YES** to try again, or **cancel**.")
 
     PENDING_ACTIONS.pop("latest", None)
 
@@ -6158,50 +5516,77 @@ def _execute_pending_plan(message):
             error_text = result.content[0].text
         except Exception:
             error_text = str(result)
-        return f"Execution failed: {error_text}"
+        return action_failed(plan["tool"], error_text)
 
+    tool = plan["tool"]
+    arguments = plan.get("arguments") or {}
     try:
         text = result.content[0].text
-
+    except Exception:
+        text = str(result)
+    try:
         data = json.loads(text)
+    except (TypeError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        # Plain-text tool result. A business-rule refusal must not read as "done".
+        if re.search(r"\bnot\s+(?:approved|sent|completed|created|updated)\b|\bfailed\b|\berror\b", text or "", re.I):
+            return action_failed(tool, text)
+        return action_done(tool, _argument_rows(arguments), note=text or None)
 
-        if data.get("wonum"):
-            return (
-                "Work Order Created Successfully\n\n"
-                f"WO Number: {data['wonum']}"
-            )
-
-        created_labels = {
-            "create_asset": ("Asset", "assetnum"),
-            "create_tool": ("Tool", "itemnum"),
-            "create_contract": ("Contract", "contractnum"),
-            "create_pm": ("PM", "pmnum"),
-        }
-
-        if plan["tool"] in created_labels and data.get("success"):
-            label, key = created_labels[plan["tool"]]
-            record = data.get("record") or {}
-            number = record.get(key) or plan["arguments"].get(key)
-            lines = [f"{label} Created Successfully"]
-            if number:
-                lines.append(f"{label} Number: {number}")
-            if record.get("description"):
-                lines.append(f"Description: {record['description']}")
-            if record.get("siteid"):
-                lines.append(f"Site: {record['siteid']}")
-            return "\n\n".join(lines[:1]) + "\n\n" + "\n".join(lines[1:])
-
-    except Exception as e:
-        print("Result formatting failed:", e)
-
-    return f"Action completed.\n\n{result}"
+    created_keys = {
+        "create_work_order": ("Work order", "wonum"),
+        "create_sr": ("Service request", "ticketid"),
+        "create_asset": ("Asset", "assetnum"),
+        "create_tool": ("Tool", "itemnum"),
+        "create_contract": ("Contract", "contractnum"),
+        "create_pm": ("PM", "pmnum"),
+        "create_pr": ("Purchase requisition", "prnum"),
+        "create_po": ("Purchase order", "ponum"),
+        "create_purchase_order": ("Purchase order", "ponum"),
+    }
+    record = data.get("record") if isinstance(data.get("record"), dict) else data
+    if tool in created_keys:
+        label, key = created_keys[tool]
+        return action_done(tool, [
+            (f"{label} number", record.get(key) or data.get(key) or arguments.get(key)),
+            ("Description", record.get("description") or arguments.get("description")),
+            ("Status", record.get("status") or data.get("status")),
+            ("Site", record.get("siteid") or arguments.get("siteid")),
+            ("Priority", record.get("reportedpriority") or record.get("wopriority") or arguments.get("priority")),
+        ])
+    if tool in ("route_workflow", "choose_workflow_option"):
+        return _workflow_result_answer(tool, data, original_question or message)
+    if tool == "approve_work_order":
+        if not data.get("success"):
+            return action_failed(tool, data.get("message") or "Maximo did not approve the work order.")
+        return action_done(tool, [
+            ("Work order", data.get("wonum")),
+            ("Description", data.get("description")),
+            ("Site", data.get("siteid")),
+            ("Status", f"{data.get('previous_status')} → {data.get('status')}"),
+        ])
+    if tool == "approve_po":
+        return action_done(tool, [("Purchase order", data.get("ponum") or arguments.get("ponum")),
+                                  ("New status", data.get("status", "APPR"))])
+    if data.get("success") is False:
+        # A tool that ran but did not make the change must not read as "done".
+        return action_failed(tool, data.get("message") or "Maximo did not make the change.")
+    if tool in FIELD_ACTION_TOOLS:
+        note = "Waiting for approval in Maximo: the work order's actual hours change once it is approved." \
+            if "waiting for approval" in (data.get("message") or "") else None
+        return action_done(tool, _field_action_result_rows(tool, data), note=note)
+    rows = _argument_rows(arguments)
+    if data.get("message"):
+        rows.append(("Result", data["message"]))
+    return action_done(tool, rows)
 
 
 def _plan_agent_action(message):
     """Build an action plan and ask the user to approve it."""
 
     try:
-        plan = plan_action(message)
+        plan = plan_action(message, known_sites=KNOWN_MAXIMO_SITES)
     except Exception as error:
         return f"Failed to build action plan: {error}"
 
@@ -6212,13 +5597,289 @@ def _plan_agent_action(message):
         return plan.get("message") or "I could not work out which action to take. Please rephrase the request."
 
     print("PLAN:", plan)
+
+    if plan["tool"] == "approve_work_order":
+        return _work_order_approval_confirmation(plan, message)
+    if plan["tool"] == "route_workflow":
+        return _workflow_route_confirmation(plan, message)
+    if plan["tool"] in FIELD_ACTION_TOOLS:
+        return _field_action_confirmation(plan, message)
+
     _set_pending_plan(plan, message)
 
-    return (
-        "Approval required:\n\n"
-        f"{json.dumps(plan, indent=2, default=str)}\n\n"
-        "Reply YES to continue."
-    )
+    return action_confirmation(plan)
+
+
+FIELD_ACTION_TOOLS = {"report_labor", "record_material", "record_meter_reading", "record_failure_report"}
+
+
+def _change(before, after):
+    if before in (None, "") and after in (None, ""):
+        return None
+    return f"{fmt_value(before)} → {fmt_value(after)}" if after not in (None, "") else fmt_value(before)
+
+
+def _field_action_confirmation(plan, message):
+    """Look the record up, pin its site, and show exactly what will be written."""
+    tool, args = plan["tool"], dict(plan["arguments"])
+    try:
+        if tool == "record_meter_reading":
+            asset, problem = field_actions.asset_meters(args["assetnum"], args.get("siteid"))
+            if problem:
+                return action_failed(tool, problem)
+            meter, problem = field_actions.pick_meter(asset, args.get("metername"))
+            if problem:
+                choices = [m.get("metername") for m in asset.get("assetmeter") or []
+                           if m.get("active", True) and m.get("metername")]
+                buttons = " ".join(
+                    say_link(name, f"meter reading {args['reading']} for {name} on asset "
+                                   f"{asset['assetnum']} at {asset['siteid']}")
+                    for name in choices)
+                return action_failed(tool, problem + (f"\n\n{buttons}" if buttons else ""))
+            unit = meter.get("measureunitid") or ""
+            args.update(assetnum=asset["assetnum"], siteid=asset["siteid"], metername=meter["metername"])
+            last = meter.get("lastreading")
+            rows = [("Asset", asset["assetnum"]), ("Description", asset.get("description")),
+                    ("Site", asset["siteid"]), ("Meter", meter["metername"]),
+                    ("Last reading", f"{fmt_value(last)} {unit}".strip() + (
+                        f" ({fmt_value(meter.get('lastreadingdate'))})" if meter.get("lastreadingdate") else "")
+                     if last not in (None, "") else "none yet"),
+                    ("New reading", f"{args['reading']} {unit}".strip())]
+            try:
+                if float(str(args["reading"]).replace(",", "")) < float(str(last).replace(",", "")):
+                    rows.append(("⚠️ Note", "Lower than the last reading – Maximo may refuse it "
+                                           "for a continuous meter."))
+            except (TypeError, ValueError):
+                pass
+        else:
+            record, problem = field_actions.work_order_for_actuals(
+                args["wonum"], args.get("siteid"), charges=tool in ("report_labor", "record_material"))
+            if problem:
+                return action_failed(tool, problem)
+            args.update(wonum=record["wonum"], siteid=record["siteid"])
+            rows = [("Work order", record["wonum"]), ("Description", record.get("description")),
+                    ("Site", record["siteid"]), ("Status", wo_status_label(record.get("status")))]
+            if tool == "report_labor":
+                rows += [("Labour", args["laborcode"]), ("Craft", args.get("craft")), ("Hours", args["hours"]),
+                         ("Actual labour hours so far", fmt_value(record.get("actlabhrs")))]
+            elif tool == "record_material":
+                rows += [("Item", args["itemnum"]), ("Quantity", args["quantity"]),
+                         ("Storeroom", args.get("storeloc") or "the item's default"),
+                         ("Actual material cost so far", fmt_value(record.get("actmatcost")))]
+            else:
+                failure_class = args.get("failurecode") or record.get("failurecode")
+                if not failure_class:
+                    return action_failed(tool, (
+                        f"Work order {record['wonum']} has no failure class, so Maximo cannot take "
+                        f"problem/cause/remedy codes. Add one, e.g. \"failure class PUMPS\"."))
+                rows += [("Failure class", failure_class), ("Problem", args.get("problem")),
+                         ("Cause", args.get("cause")), ("Remedy", args.get("remedy"))]
+                if args.get("complete"):
+                    rows.append(("Then", "complete the work order (status COMP)"))
+    except Exception as error:
+        return action_failed(tool, _maximo_error_text(error) or str(error))
+
+    _set_pending_plan({**plan, "arguments": args}, message)
+    return "\n".join([
+        record_card(f"Please confirm: {action_title(tool)}", rows),
+        "",
+        "Nothing has been changed in Maximo yet. Reply **YES** to go ahead, or **cancel** to stop.",
+    ])
+
+
+def _field_action_result_rows(tool, data):
+    if tool == "record_meter_reading":
+        unit = data.get("unit") or ""
+        return [("Asset", data.get("assetnum")), ("Site", data.get("siteid")), ("Meter", data.get("metername")),
+                ("Reading", f"{_change(data.get('previous_reading'), data.get('last_reading_now') or data.get('reading'))}"
+                            f" {unit}".strip())]
+    rows = [("Work order", data.get("wonum")), ("Site", data.get("siteid"))]
+    if tool == "report_labor":
+        rows += [("Labour", data.get("laborcode")), ("Craft", data.get("craft")), ("Hours", data.get("hours")),
+                 ("Transaction", data.get("labtransid")),
+                 ("Actual labour hours", _change(data.get("actlabhrs_before"), data.get("actlabhrs_after")))]
+    elif tool == "record_material":
+        rows += [("Item", data.get("itemnum")), ("Quantity", data.get("quantity")), ("Storeroom", data.get("storeloc")),
+                 ("Actual material cost", _change(data.get("actmatcost_before"), data.get("actmatcost_after")))]
+    else:
+        rows += [("Failure class", data.get("failurecode")), ("Problem", data.get("problem")),
+                 ("Cause", data.get("cause")), ("Remedy", data.get("remedy")),
+                 ("Status", _change(data.get("previous_status"), data.get("status"))
+                  if data.get("previous_status") else data.get("status"))]
+    return rows
+
+
+def _work_order_approval_confirmation(plan, message):
+    """Show the work order being approved; refuse up front if it can't be."""
+    arguments = plan["arguments"]
+    try:
+        record, problem = find_work_order_for_approval(arguments["wonum"], arguments.get("siteid"))
+        assignments = work_order_assignments(record) if record else []
+    except Exception as error:
+        return action_failed("approve_work_order", _maximo_error_text(error) or str(error))
+    if problem:
+        if assignments:
+            ref = f"{record['wonum']} at {record['siteid']}"
+            problem += (f"\n\nIt still has an open workflow assignment ({assignments[0].get('processname')} · "
+                        f"{assignments[0].get('description')}). {say_link('Route the workflow', f'route WO {ref}')}")
+        return action_failed("approve_work_order", problem)
+    if assignments:
+        # The workflow owns the approval: route it instead of changing the status.
+        route_plan = {"tool": "route_workflow",
+                      "arguments": {"wonum": record["wonum"], "siteid": record["siteid"], "accept": True,
+                                    **({"memo": arguments["memo"]} if arguments.get("memo") else {})}}
+        return _workflow_route_confirmation(route_plan, message, record=record, assignments=assignments,
+                                            reason="This work order is in a workflow, so it is approved by "
+                                                   "routing the workflow, not by changing the status.")
+
+    # Pin the site so YES approves exactly the record shown.
+    plan = {**plan, "arguments": {"wonum": record["wonum"], "siteid": record["siteid"]}}
+    _set_pending_plan(plan, message)
+    return "\n".join([
+        record_card(f"Please confirm: Approve work order {record['wonum']}", [
+            ("Work order", record.get("wonum")),
+            ("Description", record.get("description")),
+            ("Site", record.get("siteid")),
+            ("Current status", record.get("status")),
+            ("New status", "APPR"),
+            ("Type", record.get("worktype")),
+            ("Priority", record.get("wopriority")),
+            ("Asset", record.get("assetnum")),
+            ("Location", record.get("location")),
+            ("Reported by", record.get("reportedby")),
+            ("Reported", fmt_value(record.get("reportdate"))),
+        ]),
+        "",
+        "Nothing has been changed in Maximo yet. Reply **YES** to approve, or **cancel** to stop.",
+    ])
+
+
+def _workflow_route_confirmation(plan, message, record=None, assignments=None, reason=None):
+    """Confirm accepting / rejecting the active workflow assignment on a work order."""
+    arguments = plan["arguments"]
+    accept = bool(arguments.get("accept", True))
+    try:
+        if record is None:
+            record, problem = find_work_order(arguments["wonum"], arguments.get("siteid"))
+            if problem:
+                return action_failed("route_workflow", problem)
+        if assignments is None:
+            assignments = work_order_assignments(record)
+    except Exception as error:
+        return action_failed("route_workflow", _maximo_error_text(error) or str(error))
+    if not assignments:
+        ref = f"{record['wonum']} at {record['siteid']}"
+        return action_failed("route_workflow", (
+            f"Work order {record['wonum']} has no active workflow assignment "
+            f"(status {wo_status_label(record.get('status'))}). "
+            f"{say_link('See next steps', f'next steps for WO {ref}')}"))
+
+    assignment = assignments[0]
+    actions = assignment.get("wfaction") or []
+    chosen = [a.get("instruction") for a in actions if bool(a.get("ispositive")) == accept]
+    pinned = {"wonum": record["wonum"], "siteid": record["siteid"], "accept": accept}
+    if arguments.get("memo"):
+        pinned["memo"] = arguments["memo"]
+    _set_pending_plan({"tool": "route_workflow", "arguments": pinned}, message)
+
+    verb = "Accept" if accept else "Reject"
+    rows = [
+        ("Work order", record.get("wonum")),
+        ("Description", record.get("description")),
+        ("Site", record.get("siteid")),
+        ("Status", wo_status_label(record.get("status"))),
+        ("Workflow", assignment.get("processname")),
+        ("Current task", assignment.get("description")),
+        ("Assigned to", assignment.get("assigncode")),
+        ("Action", f"{verb} – {chosen[0]}" if chosen else verb),
+        ("Memo", arguments.get("memo")),
+    ]
+    if not chosen:
+        rows.append(("Note", f"This task has no {'positive' if accept else 'negative'} action; "
+                             "Maximo will use its default route."))
+    lines = [record_card(f"Please confirm: {verb} workflow step for work order {record['wonum']}", rows), ""]
+    if reason:
+        lines += [f"_{reason}_", ""]
+    if internal_wo_status(record.get("status")) in {"COMP", "CLOSE", "CAN"}:
+        lines += [f"⚠️ The work order is already {record.get('status')} – this assignment looks stranded.", ""]
+    lines.append("Nothing has been changed in Maximo yet. Reply **YES** to go ahead, or **cancel** to stop.")
+    return "\n".join(lines)
+
+
+def _workflow_result_answer(tool, data, question):
+    """Render route_workflow / choose_workflow_option results; store input-node choices."""
+    wonum, siteid = data.get("wonum"), data.get("siteid")
+    if not data.get("success"):
+        return action_failed(tool, data.get("message") or "Maximo did not route the workflow.")
+    if data.get("needs_choice"):
+        options = data.get("options") or []
+        _set_pending_plan({"tool": "choose_workflow_option",
+                           "arguments": {"wonum": wonum, "siteid": siteid, "location": data.get("location"),
+                                         "memo": data.get("memo") or ""},
+                           "options": options}, question)
+        table = records_table(
+            [{"n": i, "choice": o.get("instruction"),
+              "pick": say_link(f"Choose {i}", str(i))} for i, o in enumerate(options, 1)],
+            [("#", "n"), ("Choice", "choice"), ("", "pick")])
+        return "\n".join([
+            f"**Work order {wonum} – the workflow needs a decision**", "",
+            "The step was accepted and the workflow reached a choice point. Pick what happens next:", "",
+            table, "",
+            "Reply with the option number (e.g. **1**), or **cancel** to leave it at this step in Maximo.",
+        ])
+    if data.get("interaction"):
+        return action_done(tool, [("Work order", wonum), ("Site", siteid)], note=data.get("message"))
+
+    next_steps = data.get("next_assignments") or []
+    workflow_now = ("; ".join(f"{a.get('task')} – assigned to {a.get('assignee')}" for a in next_steps)
+                    if next_steps else "No active assignment – workflow finished or waiting on Maximo")
+    rows = [("Work order", wonum), ("Description", data.get("description")), ("Site", siteid)]
+    if tool == "route_workflow":
+        rows.append(("Action", "Accepted" if data.get("accepted") else "Rejected"))
+    rows += [("Memo", data.get("memo")),
+             ("Status", f"{data.get('previous_status')} → {data.get('status')}"
+                        if data.get("previous_status") and data.get("status") != data.get("previous_status")
+                        else data.get("status")),
+             ("Workflow now", workflow_now)]
+    return action_done(tool, rows)
+
+
+_OPTION_REPLY = re.compile(r"^\s*(?:option\s*|choice\s*|#)?(\d{1,2})\s*\.?\s*$", re.I)
+
+
+def handle_pending_reply(message):
+    """'cancel' for any pending action, and the option number for a workflow choice."""
+    plan, question = _peek_pending_plan()
+    if not plan:
+        return None
+    text = (message or "").strip().lower()
+    if text in _CANCEL_WORDS:
+        PENDING_ACTIONS.pop("latest", None)
+        return "Cancelled – nothing was changed in Maximo."
+    if plan.get("tool") != "choose_workflow_option":
+        return None
+    if text == "yes":
+        return "This step needs a choice – reply with the option number, or **cancel**."
+    match = _OPTION_REPLY.match(message or "")
+    if not match:
+        return None
+    options = plan.get("options") or []
+    index = int(match.group(1))
+    if not 1 <= index <= len(options):
+        return f"Please reply with a number from 1 to {len(options)}, or **cancel**."
+    arguments = {**plan["arguments"], "actionid": options[index - 1]["actionid"]}
+    PENDING_ACTIONS.pop("latest", None)
+    chosen_plan = {"tool": "choose_workflow_option", "arguments": arguments}
+    try:
+        result = _run_mcp_tool("choose_workflow_option", arguments)
+    except Exception as error:
+        return action_failed("choose_workflow_option", error)
+    _audit(question or message, chosen_plan, result)
+    try:
+        data = json.loads(result.content[0].text)
+    except Exception:
+        return action_failed("choose_workflow_option", getattr(result, "content", result))
+    return _workflow_result_answer("choose_workflow_option", data, question)
 
 
 def _parent_asset_answer(assetnum):
@@ -6229,15 +5890,24 @@ def _parent_asset_answer(assetnum):
 
     records = result.get("member", [])
     if not records:
-        return f"Asset {assetnum} not found."
+        return f"Asset **{assetnum}** was not found in Maximo."
 
     record = records[0]
-    parent = record.get("parent") or "No parent asset"
-    return (
-        f"Asset {assetnum}\n"
-        f"Description: {record.get('description', '')}\n"
-        f"Parent Asset: {parent}"
-    )
+    parent = record.get("parent")
+    if not parent:
+        return f"Asset **{assetnum}** ({record.get('description') or 'no description'}) has no parent asset."
+    try:
+        parent_rows = get_asset(parent, select="assetnum,description,status,location").get("member", [])
+    except Exception:
+        parent_rows = []
+    parent_record = parent_rows[0] if parent_rows else {}
+    return record_card(f"Parent of asset {assetnum}", [
+        ("Asset", f"{assetnum} – {record.get('description') or ''}".rstrip(" –")),
+        ("Parent asset", parent),
+        ("Parent description", parent_record.get("description")),
+        ("Parent status", parent_record.get("status")),
+        ("Parent location", parent_record.get("location")),
+    ])
 
 def maximo_parent_asset_number(question):
 
@@ -6271,17 +5941,284 @@ def _child_assets_answer(parent_asset):
     if not records:
         return f"No child assets found for asset {parent_asset}."
 
-    lines = [f"Child assets of {parent_asset}:"]
-    for record in records:
-        lines.append(f"- {record.get('assetnum')} ({record.get('description', '')})")
+    lines = [f"**Child assets of {parent_asset}** — {len(records)} found", "",
+             records_table(records, [("Asset", "assetnum"), ("Description", "description"),
+                                     ("Status", lambda r: r.get("status_description") or r.get("status")),
+                                     ("Location", "location")])]
 
     try:
         has_more = _next_page_number(result, 1) is not None
     except RuntimeError:
         has_more = False
     if has_more:
-        lines.append(f"(Showing the first {len(records)}; more child assets exist.)")
+        lines.extend(["", f"_Showing the first {len(records)}; more child assets exist._"])
     return "\n".join(lines)
+
+
+def get_collection_summary(question, object_name):
+    """Deterministic summary of a collection: total, status mix, type mix, latest records."""
+
+    where = maximo_collection_where(question, object_name)
+    title = LIST_COLUMNS.get(object_name, (object_name.replace("MXAPI", "").title(),))[0]
+    try:
+        total = get_object_count(object_name, where=where)
+    except Exception as error:
+        return _maximo_error_text(error) or f"Maximo could not summarise {title.lower()}: {error}"
+    lines = [f"**{title} summary** — {total:,} found", "", f"_Filter: {describe_where(where)}._"]
+    if not total:
+        return "\n".join(lines)
+
+    breakdowns = [("status", "Status")]
+    if object_name == "MXAPIWO":
+        breakdowns += [("worktype", "Work type"), ("siteid", "Site")]
+    elif object_name in ("MXAPIASSET", "MXAPIPO", "MXAPIPR", "MXAPISR", "MXAPIPM", "MXAPILOCATIONS"):
+        breakdowns += [("siteid", "Site")]
+    for column, label in breakdowns:
+        try:
+            groups = group_count(object_name, column, where=where, limit=8)
+        except Exception as error:  # noqa: BLE001 - other sections still useful
+            print(f"[Summary] group by {column} failed: {type(error).__name__}")
+            continue
+        if not groups or (len(groups) == 1 and groups[0][1] == total):
+            continue
+        shown = sum(count for _, count in groups)
+        rows = [[value, f"{count:,}", f"{100 * count / total:.0f}%"] for value, count in groups]
+        if total > shown:
+            rows.append(["Other / blank", f"{total - shown:,}", f"{100 * (total - shown) / total:.0f}%"])
+        lines.extend(["", f"**By {label.lower()}**", "",
+                      markdown_table([label, "Count", "Share"], rows, right_align=(1, 2))])
+
+    options = maximo_collection_request_options(question, object_name)
+    try:
+        latest = get_object(object_name, where=where, page_size=5,
+                            select=options.get("select"), order_by=options.get("order_by")).get("member", [])
+    except Exception:
+        latest = []
+    if latest and object_name in LIST_COLUMNS:
+        lines.extend(["", "**Sample records**", "", records_table(latest, LIST_COLUMNS[object_name][1])])
+    return "\n".join(lines)
+
+
+LAST_WO_FILTER = core.SessionDict("last_wo_filter")  # per browser session
+LAST_WO_FILTER_TTL_SECONDS = 30 * 60
+_WO_PLURAL = re.compile(r"\b(?:work\s*orders|wos|jobs)\b|\bwork\s*order\s+list\b", re.I)
+_WO_NOT_A_LIST = re.compile(
+    r"\b(?:download|export|excel|csv|spreadsheet|most|top\s+\d+\s+assets?|trend|dashboard|hotspots?|"
+    r"backlog\s+ag|ageing|aging|compare|comparison|summar\w*|overview|kpis?|average|percentage|rate|"
+    r"history|recommend\w*|predict\w*|morning\s+brief|by\s+site|per\s+site|each\s+site)\b", re.I)
+
+
+def work_order_list_request(message):
+    """(spec, warnings) when the message asks for a filtered list/count of work orders, else None."""
+    if not _WO_PLURAL.search(message or "") or _WO_NOT_A_LIST.search(message or ""):
+        return None
+    if maximo_grouped_count_requested(message):
+        return None
+    spec, warnings = work_order_filter_spec(message)
+    if not set(spec) - {"asset"} and not warnings:
+        return None  # no filters (or only an asset: the asset-history answer covers that)
+    return spec, warnings
+
+
+def work_order_filter_answer(message, spec, warnings=(), count_only=None, questions=None, save_links=True):
+    """List (or count) work orders for a filter spec, with refine buttons; remembers the filter.
+
+    `questions` is the chain that produced the spec (first question + follow-ups); a saved
+    view stores it and re-parses it at every run so relative dates stay relative.
+    """
+    where = wo_filters.where(spec)
+    order_by = wo_filters.order_by(spec)
+    description = wo_filters.describe(spec)
+    if count_only is None:
+        count_only = maximo_collection_count_requested(message)
+    LAST_WO_FILTER.update(spec=spec, count_only=count_only, ts=time.monotonic(),
+                          questions=list(questions or [message]))
+    try:
+        total = get_object_count("MXAPIWO", where=where)
+        if count_only:
+            answer = count_answer("work orders", total, where, filter_text=description)
+        else:
+            select = list_select("MXAPIWO", None)
+            records = get_object("MXAPIWO", where=where, select=select, order_by=order_by,
+                                 page_size=20).get("member", []) if total else []
+            if not records:
+                answer = f"No work orders match this request.\n\n_Filter: {description}._"
+            else:
+                answer = list_answer("MXAPIWO", records, total=total, where=where, select=select,
+                                     order_by=order_by, filter_text=description)
+    except Exception as error:
+        return _maximo_error_text(error) or f"Maximo could not run this work-order query: {error}"
+    lines = [answer]
+    for warning in warnings:
+        lines += ["", f"⚠️ {warning}"]
+    lines += ["", wo_filters.refine_links(spec, say_link)]
+    if save_links:
+        lines += ["", saved_view_links()]
+    return "\n".join(lines)
+
+
+def handle_work_order_refinement(message):
+    """'only priority 1', 'what about NASHUA', 'sort oldest first' after a work-order list."""
+    last = LAST_WO_FILTER.get("spec")
+    if not last or time.monotonic() - LAST_WO_FILTER.get("ts", 0) > LAST_WO_FILTER_TTL_SECONDS:
+        return None
+    if not wo_filters.is_refinement(message):
+        return None
+    update, warnings = work_order_filter_spec(message)
+    if not update:
+        return None
+    return work_order_filter_answer(message, wo_filters.merge(last, update), warnings,
+                                    count_only=LAST_WO_FILTER.get("count_only", False),
+                                    questions=LAST_WO_FILTER.get("questions", []) + [message])
+
+
+# ------------------------------------------------------------ saved views
+
+saved_views.configure(build_spec=work_order_filter_spec)
+
+
+def saved_view_links():
+    links = [say_link("Save this view", "save this view"),
+             say_link("Email me this every morning", "email me this every morning")]
+    if saved_views.teams_configured():
+        links.append(say_link("Post to Teams every morning", "every morning post this to Teams"))
+    return "Keep it: " + " ".join(links)
+
+
+def _last_wo_questions():
+    if not LAST_WO_FILTER.get("questions"):
+        return None
+    if time.monotonic() - LAST_WO_FILTER.get("ts", 0) > LAST_WO_FILTER_TTL_SECONDS:
+        return None
+    return list(LAST_WO_FILTER["questions"])
+
+
+def _view_summary(view):
+    if not view["channels"]:
+        return "no digest"
+    where = " and ".join(
+        f"email to {', '.join(view['recipients'])}" if c == "email" else "Teams" for c in view["channels"])
+    state = "" if view["enabled"] else " – **paused**"
+    return f"{saved_views.schedule_label(view['days'], view['at_time'])} by {where}{state}"
+
+
+def _digest_created_answer(view, warnings=()):
+    now = saved_views._now()
+    nxt = saved_views.next_slot(view, now)
+    lines = [f"**Scheduled: {view['name']}**", "",
+             f"I'll send this {_view_summary(view)}"
+             + (" (skipped on days when nothing matches)" if view["skip_empty"] else "") + ".",
+             f"_Filter (re-evaluated at each run): {wo_filters.describe(saved_views.spec_for(view['questions'])[0])}._"]
+    if nxt:
+        lines.append(f"_Next digest: {nxt:%a %d %b %H:%M}._")
+    for warning in warnings:
+        lines += ["", f"⚠️ {warning}"]
+    lines += ["", " ".join([say_link("Send a test now", f"send digest {view['name']} now"),
+                            say_link("Preview", f"show view {view['name']}"),
+                            say_link("Pause", f"pause digest {view['name']}"),
+                            say_link("Delete", f"delete view {view['name']}")])]
+    return "\n".join(lines)
+
+
+def _views_list_answer():
+    views = saved_views.list_views()
+    if not views:
+        return ("You have no saved views yet. Ask for a work-order list (e.g. “overdue priority 1 work "
+                "orders at BEDFORD”) and press **Save this view**, or say “every morning send me …”.")
+    rows = [[v["name"], _view_summary(v), v.get("last_status") or "—",
+             f"{say_link('Show', 'show view ' + v['name'])} {say_link('Send now', 'send digest ' + v['name'] + ' now')}"]
+            for v in views]
+    return "**Saved views**\n\n" + markdown_table(["View", "Digest", "Last run", ""], rows)
+
+
+def handle_saved_view_command(message):
+    """Saved views and scheduled digests. Returns an answer, or None when the message is not one."""
+    command = saved_views.parse_command(message)
+    if not command:
+        return None
+    action = command["action"]
+
+    if action == "list":
+        return _views_list_answer()
+
+    if action == "save":
+        questions = _last_wo_questions()
+        if not questions:
+            return ("There is no recent work-order list to save. Ask for one first, e.g. "
+                    "“open priority 1 work orders at BEDFORD”, then say **save this view**.")
+        spec, _ = saved_views.spec_for(questions)
+        view = saved_views.save_view(command["name"] or saved_views.short_name(spec), questions)
+        return (f"Saved as **{view['name']}**. Open it any time with “show view {view['name']}”.\n\n"
+                + " ".join([say_link("Email me this every morning", f"every morning email me view {view['name']}"),
+                            say_link("All saved views", "list my saved views")]))
+
+    if action == "schedule":
+        schedule = command["schedule"]
+        query = command["query"]
+        view = None
+        named = re.match(r"^(?:my\s+|the\s+)?(?:saved\s+)?view\s+(.+)$", query, re.I)
+        if named or saved_views.get_view(query):
+            view = saved_views.get_view(named.group(1) if named else query)
+            if not view:
+                return f"I could not find a saved view called “{named.group(1)}”. " + say_link("List saved views", "list my saved views")
+            questions = view["questions"]
+        elif saved_views.refers_to_last_list(query) or not query:
+            questions = _last_wo_questions()
+            if not questions:
+                return ("Which work orders should the digest contain? For example: "
+                        "“every morning send me overdue priority 1 work orders at BEDFORD”.")
+        else:
+            if wo_filters.OTHER_OBJECTS.search(query) and not re.search(r"\bwork\s*orders?\b|\bwos?\b", query, re.I):
+                return ("Scheduled digests work for **work-order** lists for now, e.g. “every morning send me "
+                        "overdue priority 1 work orders at BEDFORD”.")
+            questions = [query]
+        spec, warnings = saved_views.spec_for(questions)
+        if not set(spec) - {"sort"}:
+            return (f"I couldn't find any filter in “{query}”, so the digest would contain every work order. "
+                    "Add a site, status, priority, work type, owner or “overdue”, e.g. "
+                    "“every morning send me overdue priority 1 work orders at BEDFORD”.")
+        problem = saved_views.check_schedule(schedule)
+        if problem:
+            return problem
+        if view:
+            view = saved_views.set_schedule(view["id"], schedule)
+        else:
+            view = saved_views.save_view(command["name"] or saved_views.short_name(spec), questions, schedule)
+        return _digest_created_answer(view, warnings)
+
+    view = saved_views.get_view(command["ref"])
+    if not view:
+        if action == "send_now":
+            return None  # "send ..." that is not about a saved view
+        return f"I could not find a saved view called “{command['ref']}”. " + say_link("List saved views", "list my saved views")
+
+    if action == "show":
+        spec, warnings = saved_views.spec_for(view["questions"])
+        answer = work_order_filter_answer(view["questions"][-1], spec, warnings, count_only=False,
+                                          questions=view["questions"], save_links=False)
+        return f"**Saved view: {view['name']}** ({_view_summary(view)})\n\n{answer}"
+    if action == "delete":
+        saved_views.delete_view(view["id"])
+        return f"Deleted **{view['name']}**" + (" and its digest." if view["channels"] else ".")
+    if action == "pause":
+        if not view["channels"]:
+            return f"**{view['name']}** has no digest scheduled."
+        saved_views.set_enabled(view["id"], False)
+        return f"Paused the digest for **{view['name']}**. " + say_link("Resume", f"resume digest {view['name']}")
+    if action == "resume":
+        if not view["channels"]:
+            return f"**{view['name']}** has no digest scheduled. Say e.g. “every morning email me view {view['name']}”."
+        saved_views.set_enabled(view["id"], True)
+        return f"Resumed: **{view['name']}** – {_view_summary(saved_views.get_view(str(view['id'])))}."
+    if action == "send_now":
+        if not view["channels"]:
+            return (f"**{view['name']}** has no digest yet. Say e.g. “every morning email me view {view['name']}”.")
+        try:
+            status = saved_views.send_digest(view)
+        except Exception as error:
+            return f"The test digest for **{view['name']}** failed: {error}"
+        return f"Test digest for **{view['name']}**: {status}."
+    return None
 
 
 def _collection_answer(message, collection_object):
@@ -6305,11 +6242,14 @@ def _collection_answer(message, collection_object):
 
 def maximo_grouped_count_requested(question):
     """Detect aggregate requests grouped by a Maximo field."""
-    text = (question or "").lower()
-    return bool(
+    text = re.sub(r"\b(?:sort(?:ed)?|order(?:ed)?|arranged?)\s+by\b", "", (question or "").lower())
+    grouped = re.search(r"\b(?:by|per|for each|grouped by|breakdown by|according to|based\s+on)\s+(?:the\s+)?(?:status|location|site|priority|work type|worktype)\b", text)
+    # "work orders by site" / "assets by status" are grouped counts too, even
+    # without "how many"; but "work orders at site BEDFORD by ..." stays a list.
+    return bool(grouped and (
         maximo_collection_count_requested(text)
-        and re.search(r"\b(?:by|per|for each|grouped by|breakdown by|according to|based\s+on)\s+(?:the\s+)?(?:status|location|site|priority|work type|worktype)\b", text)
-    )
+        or not re.search(r"\b(?:show|list|give)\b.*\b(?:at|in|for)\s+(?:site\s+)?[A-Z0-9]{3,}\b", question or "")
+    ))
 
 
 def maximo_group_field(question, object_name):
@@ -6329,11 +6269,10 @@ def maximo_group_field(question, object_name):
 
 
 def get_maximo_grouped_count_answer(question, object_name):
-    """Count all matching records grouped by status, location, site, or WO field."""
+    """Count all matching records grouped by status, location, site, or WO field (Maximo group-by)."""
     group_field = maximo_group_field(question, object_name)
     if not group_field:
         return None
-
     labels = {
         "MXAPIWO": "work orders",
         "MXAPIASSET": "assets",
@@ -6341,47 +6280,14 @@ def get_maximo_grouped_count_answer(question, object_name):
     }
     if object_name not in labels:
         return None
-
     where = maximo_collection_where(question, object_name)
-    counts = Counter()
-    page_number = 1
+    field_label = {
+        "status": "Status", "location": "Location", "siteid": "Site",
+        "worktype": "Work type", "wopriority": "Priority"
+    }[group_field]
     try:
-        while True:
-            result = get_object(
-                object_name,
-                page_size=100,
-                where=where,
-                page_number=page_number,
-                select=f"{group_field}"
-            )
-            records = result.get("member", [])
-            for record in records:
-                value = record.get(group_field)
-                if isinstance(value, dict):
-                    value = value.get("description") or value.get("value")
-                key = str(value).strip() if value not in (None, "") else "(not set)"
-                counts[key] += 1
-
-            next_number = _next_page_number(result, page_number)
-            if next_number is None:
-                break
-            if not records:
-                break
-            page_number = next_number
-
-        total = sum(counts.values())
-        title = labels[object_name].title()
-        field_label = {
-            "status": "Status", "location": "Location", "siteid": "Site",
-            "worktype": "Work type", "wopriority": "Priority"
-        }[group_field]
-        if not counts:
-            return f"Maximo returned no {labels[object_name]} matching your filters."
-        lines = [f"{title} by {field_label.lower()}:", ""]
-        for value, count in sorted(counts.items(), key=lambda item: (-item[1], item[0].casefold())):
-            lines.append(f"- {value}: {count}")
-        lines.extend(["", f"Total {labels[object_name]}: {total}"])
-        return "\n".join(lines)
+        total = get_object_count(object_name, where=where)
+        groups = group_count(object_name, group_field, where=where, limit=25)
     except MaximoConfigurationError:
         return "Maximo is not configured. Set MAXIMO_API_KEY in .env."
     except requests.HTTPError as error:
@@ -6389,6 +6295,19 @@ def get_maximo_grouped_count_answer(question, object_name):
         return f"Maximo rejected the grouped count query (HTTP {status_code})."
     except (requests.RequestException, ValueError, RuntimeError) as error:
         return f"Unable to retrieve the grouped count from Maximo: {error}"
+    if not total:
+        return f"No {labels[object_name]} match this request.\n\n_Filter: {describe_where(where)}._"
+    rows = [[value, f"{count:,}", f"{100 * count / total:.0f}%"] for value, count in groups]
+    rest = total - sum(count for _, count in groups)
+    if rest > 0:
+        rows.append(["Other / not set", f"{rest:,}", f"{100 * rest / total:.0f}%"])
+    return "\n".join([
+        f"**{labels[object_name].capitalize()} by {field_label.lower()}** — {total:,} in total",
+        "",
+        f"_Filter: {describe_where(where)}._",
+        "",
+        markdown_table([field_label, "Count", "Share"], rows, right_align=(1, 2)),
+    ])
 
 
 def maximo_grouped_count_object(question):
@@ -6422,7 +6341,39 @@ def monthly_work_order_trend_requested(question):
 
 
 
+def _work_order_related(focus, kind):
+    """(assetnum|location, siteid) of the remembered work order, for "show its asset"."""
+    field = "assetnum" if kind == "asset" else "location"
+    where = f'wonum="{focus["id"]}"' + (f' and siteid="{focus["site"]}"' if focus.get("site") else "")
+    try:
+        members = (get_object("MXAPIWO", page_size=2, where=where,
+                              select=f"wonum,siteid,{field}") or {}).get("member") or []
+    except Exception as error:
+        print(f"[Focus] related lookup failed: {type(error).__name__}")
+        return None
+    if len(members) != 1:
+        return None
+    return members[0].get(field), members[0].get("siteid")
+
+
+focus_record.configure(site_of=maximo_site_id, related=_work_order_related)
+
+
 def _route_message(request):
+    """Route a message, first expanding "this" / "it" / "its asset" to the record
+    discussed just before (services/focus_record.py)."""
+    resolved, focus, known_answer = focus_record.resolve(request.message)
+    if known_answer:
+        return known_answer, True
+    if focus is not None:
+        print(f"[Focus] {request.message!r} -> {resolved!r}")
+        request = ChatRequest(message=resolved, history=list(getattr(request, "history", None) or []))
+    answer, should_record = _route_resolved_message(request)
+    focus_record.after_answer(request.message, answer)
+    return answer, should_record
+
+
+def _route_resolved_message(request):
     """Resolve a chat message without the LLM where possible.
 
     Returns (answer, should_record). answer is None when nothing deterministic
@@ -6447,29 +6398,88 @@ def _route_message(request):
     if pending_tool:
         return pending_tool, False
 
-    # 1. Approval of a stored plan. Must come before agent planning.
+    # 1. Replies to a stored plan: cancel, a workflow option number, or YES.
+    pending_answer = handle_pending_reply(message)
+    if pending_answer:
+        return pending_answer, False
     if message.strip().upper() == "YES":
         return _execute_pending_plan(message), False
+
+    # 1b. Saved views and scheduled digests ("every morning send me overdue P1 work orders at BEDFORD").
+    saved_view_answer = handle_saved_view_command(message)
+    if saved_view_answer:
+        return saved_view_answer, False
 
     # 2. Tool status changes (before agent planning, which used to swallow them).
     status_response = handle_tool_status_update(message)
     if status_response:
         return status_response["response"], False
 
-    # 3. Agent action requested -> build a plan and ask for approval.
+    # 3. Data-model questions ("which fields are required to create a work
+    # order?") are answered by IBM's Maximo MCP server (apischema). Checked
+    # before agent planning so "create" in a question doesn't start a write.
+    schema_request = schema_question(message)
+    if schema_request:
+        clear_conversation_memory()
+        return _schema_answer(schema_request), False
+
+    # 4. Agent action requested -> build a plan and ask for approval.
     if agent_action_requested(message):
         print("=== AGENT MODE TRIGGERED ===")
         return _plan_agent_action(message), False
 
-    # 4. Normal question handling.
+    # 4b. Follow-up refinement of the last work-order list ("only priority 1").
+    refined = handle_work_order_refinement(message)
+    if refined:
+        return refined, False
+
+    # 5. Normal question handling.
     print(f"\nQUESTION:\n{message}\n")
     print(f"FILES IN SESSION: {len(SESSION_FILES)}")
+
+    # Slide Use Case 5: Manuals + Maximo (RAG) — combine uploaded manuals with
+    # live Maximo data via build_prompt() when the user mentions manuals/SOPs.
+    if manuals_plus_maximo_requested(message, bool(SESSION_FILES)):
+        return None, False
+
+    # Gateway MCP tools: recommendations, approval predictions, analytics,
+    # business-rule checks. Answered by the gateway server, not in-process.
+    gateway_call = match_gateway_request(message)
+    if gateway_call:
+        clear_conversation_memory()
+        return _gateway_answer(*gateway_call), False
+
+    # Slide Use Case 2: Supervisor morning brief
+    if supervisor_morning_brief_requested(message):
+        clear_conversation_memory()
+        return get_supervisor_morning_brief(), False
+
+    # Filtered work-order lists and counts ("in progress at BEDFORD", "EM not approved
+    # reported this month sorted by priority"). Before asset history so
+    # "priority 1 work orders for asset 11430" stays a filtered list.
+    wo_request = work_order_list_request(message)
+    if wo_request:
+        clear_conversation_memory()
+        return work_order_filter_answer(message, *wo_request), False
+
+    # Slide Use Case 3: Asset history on demand
+    history_asset = asset_history_requested(message)
+    if history_asset:
+        clear_conversation_memory()
+        return get_asset_work_history(history_asset), False
+
+    # Slide Use Case 4: Storeroom checks
+    storeroom_item = storeroom_check_requested(message)
+    if storeroom_item:
+        clear_conversation_memory()
+        return get_storeroom_check_answer(storeroom_item), False
 
     # Handle explicit work-order IDs before any collection/summary routing.
     # This prevents "work order ABC" from falling through to an unfiltered
     # MXAPIWO collection request and returning the first page of work orders.
+    # "download/export work order 1001" is a download, handled further down.
     exact_wonum = maximo_work_order_number(message)
-    if exact_wonum:
+    if exact_wonum and not re.search(r"\b(?:download|export)\b", message, re.I):
         print(f"[EARLY WO EXACT LOOKUP] wonum={exact_wonum}")
         clear_conversation_memory()
         return get_maximo_work_order_answer(exact_wonum), False
@@ -6507,6 +6517,11 @@ def _route_message(request):
 
     if work_order_status_breakdown_requested(message):
         clear_conversation_memory()
+        # With a filter (site, type, ...) use the grouped count, which honours it.
+        if set(work_order_filter_spec(message)[0]) - {"sort"}:
+            grouped = get_maximo_grouped_count_answer(message + " by status", "MXAPIWO")
+            if grouped:
+                return grouped, False
         return get_work_order_status_breakdown(), False
 
     if vendor_with_most_contracts_requested(message):
@@ -6542,6 +6557,56 @@ def _route_message(request):
         return get_maintenance_focus_recommendations(), False
 
     # ---------------------------------------------------------
+    # PENDING PR APPROVALS
+    # ---------------------------------------------------------
+
+    if "pending pr approvals" in message.lower():
+
+        print("PENDING PR APPROVALS REQUEST")
+
+        try:
+            result = _run_mcp_tool(
+                "get_pending_pr_approvals",
+                {}
+            )
+
+            try:
+                return result.content[0].text, False
+            except Exception:
+                return str(result), False
+
+        except Exception as error:
+            return (
+                f"Unable to retrieve pending PR approvals: {error}",
+                False
+            )
+
+    # ---------------------------------------------------------
+    # PENDING PO APPROVALS
+    # ---------------------------------------------------------
+
+    if "pending po approvals" in message.lower():
+
+        print("PENDING PO APPROVALS REQUEST")
+
+        try:
+            result = _run_mcp_tool(
+                "get_pending_po_approvals",
+                {}
+            )
+
+            try:
+                return result.content[0].text, False
+            except Exception:
+                return str(result), False
+
+        except Exception as error:
+            return (
+                f"Unable to retrieve pending PO approvals: {error}",
+                False
+            )
+
+    # ---------------------------------------------------------
     # APPROVAL DASHBOARD
     # ---------------------------------------------------------
 
@@ -6562,32 +6627,25 @@ def _route_message(request):
 
         print("APPROVAL DASHBOARD REQUEST")
 
-        try:
-
-            result = _run_mcp_tool(
-                "get_pending_approvals",
-                {}
-            )
-
-            try:
-                return result.content[0].text, False
-            except Exception:
-                return str(result), False
-
-        except Exception as error:
-
-            return (
-                f"Unable to retrieve pending approvals: {error}",
-                False
-            )
-        
+        # Same tables as "pending PO/PR approvals", both through the gateway.
+        sections = [
+            _gateway_answer("get_pending_po_approvals", {}),
+            _gateway_answer("get_pending_pr_approvals", {}),
+        ]
+        totals = [int(m.group(1)) for m in (
+            re.search(r"waiting for approval\*\*\s*—\s*([\d,]+)", sec.replace(",", "")) for sec in sections
+        ) if m]
+        heading = "**Pending approvals**" + (f" — {sum(totals):,} in total" if len(totals) == 2 else "")
+        return "\n\n".join([heading, *sections,
+                             "_Ask `which POs are likely to be approved` for approval predictions._"]), False
     
     if asset_360_requested(message):
 
+        # Drop the phrase itself first, so "asset 360 for 11430" doesn't read 360 as the asset.
+        asset_text = re.sub(r"\basset\s+(?:360|overview|summary|profile)\b", " ", message, flags=re.I)
         asset_match = re.search(
-            r"\basset\s+([A-Za-z0-9._-]+)",
-            message,
-            re.I
+            r"\b(?:asset|for|of)\s+(?:number\s+|no\.?\s+|#\s*)?([A-Za-z0-9][A-Za-z0-9._-]*\d[A-Za-z0-9._-]*|[A-Z][A-Z0-9._-]+)\b",
+            asset_text,
         )
 
         if asset_match:
@@ -6642,7 +6700,9 @@ def _route_message(request):
         return answer, False
 
     if parent_asset_requested(message):
-        assetnum = maximo_asset_number(message)
+        assetnum = maximo_asset_number(message) or _pick_record_id(
+            re.sub(r"^.*?\bparent\s+asset\b", "", message, flags=re.I | re.S)
+        )
         if assetnum:
             return _parent_asset_answer(assetnum), False
 
@@ -6701,10 +6761,7 @@ def _route_message(request):
 
         print("SUMMARY HANDLER HIT:", collection_object)
 
-        return get_maximo_summary_answer(
-            message,
-            target
-        ), False
+        return get_collection_summary(message, collection_object), False
 
     if resource:
         clear_conversation_memory()
@@ -6816,34 +6873,33 @@ def _route_message(request):
 
         if len(matches) == 1:
             tool = matches[0]
-            lines = [
-                f"Tool: {tool.get('itemnum') or 'N/A'}",
-                f"Description: {tool.get('description') or 'N/A'}",
-                f"Item type: {tool.get('itemtype') or 'N/A'}",
-                "Available locations:"
-            ]
             locations = tool.get("_matched_locations") or [{
                 "siteid": tool.get("siteid"),
                 "location": tool.get("location"),
                 "status": tool.get("status"),
             }]
-            for place in locations:
-                lines.append(
-                    f"- Site: {place.get('siteid') or 'N/A'} | "
-                    f"Location: {place.get('location') or 'N/A'} | "
-                    f"Status: {place.get('status') or 'N/A'}"
-                )
-            return "\n".join(lines), False
+            return "\n".join([
+                record_card(f"Tool {tool.get('itemnum') or ''}".strip(), [
+                    ("Description", tool.get("description")),
+                    ("Item type", tool.get("itemtype")),
+                ]),
+                "",
+                f"**Stocked in {len(locations)} place{'s' if len(locations) != 1 else ''}**",
+                "",
+                records_table(locations, [("Site", "siteid"), ("Location", "location"), ("Status", "status")]),
+            ]), False
 
         PENDING_TOOL_LOOKUP["latest"] = {"matches": matches}
-        lines = [f"{i}. {tool.get('itemnum') or 'N/A'} — {tool.get('description') or 'N/A'}"
-                 for i, tool in enumerate(matches, start=1)]
-        return (
-            f"Found {len(matches)} tools matching '{tool_search_term}':\n\n"
-            + "\n".join(lines)
-            + "\n\nReply with the number of the tool you want to view, or 'both' to show all matches.",
-            False
-        )
+        return "\n".join([
+            f"**{len(matches)} tools match “{tool_search_term}”**",
+            "",
+            markdown_table(["#", "Tool", "Description"], [
+                [i, tool.get("itemnum") or "—", tool.get("description") or "—"]
+                for i, tool in enumerate(matches, start=1)
+            ], right_align=(0,)),
+            "",
+            "Reply with the number of the tool you want to view, or 'both' to show all matches.",
+        ]), False
 
 
     # These two deterministic branches used to sit *after* the summary branch
@@ -6906,6 +6962,13 @@ def _route_message(request):
     target = maximo_summary_target(message)
     if target:
         clear_conversation_memory()
+        if target["kind"] == "collection":
+            # Lists come straight from Maximo as a table; the LLM used to
+            # paraphrase them (and sometimes got the figures wrong).
+            if re.search(r"\b(summary|summarize|summarise|overview|breakdown|insights?|analy[sz]e)\b",
+                         message, re.IGNORECASE):
+                return get_collection_summary(message, target["object_name"]), False
+            return _collection_answer(message, target["object_name"]), False
         return get_maximo_summary_answer(message, target), False
 
     spreadsheet_answer = build_spreadsheet_answer(message)
@@ -6966,6 +7029,22 @@ def chat(request: ChatRequest):
     print(answer[:1000])
     record_exchange(request.message, answer)
     return {"response": format_answer(answer, structured=False)}
+
+
+class LoadMoreRequest(BaseModel):
+    token: str
+
+
+@router.post("/chat/more")
+def chat_load_more(request: LoadMoreRequest):
+    """Next rows of a long table in an answer ("Show more" button)."""
+    try:
+        result = load_more(request.token)
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=_maximo_error_text(error) or str(error)) from error
+    if result is None:
+        raise HTTPException(status_code=410, detail="This list has expired. Ask the question again.")
+    return result
 
 
 @router.post("/chat/stream")
@@ -7029,6 +7108,34 @@ def chat_stream(request: ChatRequest):
     )
 
 
+@router.get("/saved-views")
+def saved_views_list():
+    """Saved work-order views and their digest schedules."""
+    return saved_views.list_views()
+
+
+@router.post("/saved-views/{view_id}/send")
+def saved_views_send(view_id: int):
+    """Send a view's digest now (test)."""
+    view = saved_views.get_view(str(view_id))
+    if not view:
+        raise HTTPException(status_code=404, detail="View not found")
+    if not view["channels"]:
+        raise HTTPException(status_code=400, detail="This view has no digest schedule")
+    try:
+        return {"status": saved_views.send_digest(view)}
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=str(error))
+
+
+@router.delete("/saved-views/{view_id}")
+def saved_views_delete(view_id: int):
+    if not saved_views.get_view(str(view_id)):
+        raise HTTPException(status_code=404, detail="View not found")
+    saved_views.delete_view(view_id)
+    return {"deleted": view_id}
+
+
 @router.post("/save-chat")
 def save_chat(request: SaveChatRequest):
 
@@ -7044,6 +7151,21 @@ def save_chat(request: SaveChatRequest):
 def history():
 
     return chat_history.list_history()
+
+
+@router.get("/history/details")
+def history_details():
+
+    return chat_history.list_history_details()
+
+
+@router.get("/history/{filename}/meta")
+def history_meta(filename: str):
+
+    meta = chat_history.get_chat_metadata(filename)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return meta
 
 
 @router.get("/history/{filename}")

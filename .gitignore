@@ -7,3 +7,10 @@ __pycache__/
 uploads/
 vector_db/
 models/
+
+# approval notification state
+data/
+
+# local runtime data
+chats/
+audit.log

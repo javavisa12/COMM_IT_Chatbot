@@ -1,6 +1,6 @@
 fastapi
 uvicorn
-llama-cpp-python
+mcp
 python-multipart
 pydantic
 requests
@@ -10,3 +10,6 @@ pymupdf
 openpyxl
 xlrd
 pandas
+numpy
+transformers
+torch

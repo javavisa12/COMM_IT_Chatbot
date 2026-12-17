@@ -1,0 +1,37 @@
+# Builds the chatbot image on the cluster straight from GitHub, using the
+# Dockerfile in the repo. Paste into the web console (+ > Import YAML), or:
+#   oc apply -f openshift/build.yaml
+# If the GitHub repo is private, create a source secret named "github-cred"
+# (username + personal access token) and uncomment sourceSecret below.
+---
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: chatbot
+spec:
+  # Lets the Deployment refer to the image simply as "chatbot:latest".
+  lookupPolicy:
+    local: true
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: chatbot
+spec:
+  source:
+    type: Git
+    git:
+      uri: https://github.com/javavisa12/COMM_IT_Chatbot
+      ref: main
+    # sourceSecret:
+    #   name: github-cred
+  strategy:
+    type: Docker
+    dockerStrategy:
+      dockerfilePath: Dockerfile
+  output:
+    to:
+      kind: ImageStreamTag
+      name: chatbot:latest
+  triggers:
+    - type: ConfigChange

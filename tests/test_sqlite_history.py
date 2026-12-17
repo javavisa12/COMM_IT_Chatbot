@@ -11,6 +11,7 @@ from openpyxl import Workbook, load_workbook
 
 from backend import chat_history
 from backend.routers import (
+    _export_select,
     ChatRequest,
     build_prompt,
     build_spreadsheet_answer,
@@ -62,7 +63,15 @@ from backend.services.file_service import load_file
 
 
 class SqliteHistoryStoreTests(unittest.TestCase):
+    def _session_file(self, name):
+        """An existing file to list in SESSION_FILES (search skips missing files)."""
+        path = os.path.join(self.temp_dir, name)
+        open(path, "wb").close()
+        return path
+
     def setUp(self):
+        from backend.services import focus_record
+        focus_record.forget()  # each test starts without a remembered record
         self.temp_dir = tempfile.mkdtemp()
         self.original_chat_dir = chat_history.CHAT_DIR
         self.original_knowledge_db_path = rag_service.KNOWLEDGE_DB_PATH
@@ -320,8 +329,9 @@ class SqliteHistoryStoreTests(unittest.TestCase):
             response.media_type
         )
         self.assertIn('filename="toolinv.xlsx"', response.headers["content-disposition"])
-        self.assertEqual(rows[0], ("itemnum", "description", "latefield"))
-        self.assertEqual(rows[2], ("TOOL-2", None, "kept"))
+        # Known objects export a fixed column set (EXPORT_COLUMNS), on every page.
+        self.assertEqual(rows[0], ("itemnum", "description", "status", "location", "siteid", "itemtype"))
+        self.assertEqual(rows[2][0], "TOOL-2")  # read_only mode drops trailing empty cells
         self.assertEqual(get_object.call_count, 2)
 
     def test_generic_download_exports_scalar_columns_for_unlisted_object(self):
@@ -346,7 +356,8 @@ class SqliteHistoryStoreTests(unittest.TestCase):
             "MXAPIINCIDENT",
             page_size=50,
             where=None,
-            page_number=1
+            page_number=1,
+            select=_export_select("MXAPIINCIDENT")
         )
 
     def test_generic_download_includes_columns_found_on_later_pages(self):
@@ -361,11 +372,12 @@ class SqliteHistoryStoreTests(unittest.TestCase):
         async def read_response(response):
             return b"".join([chunk async for chunk in response.body_iterator])
 
+        # Objects without a fixed column set (EXPORT_COLUMNS) keep every field seen.
         with patch(
             "backend.routers.get_object",
             side_effect=[first_page, second_page]
         ):
-            response = download_maximo_object("MXAPIWO")
+            response = download_maximo_object("MXAPIINCIDENT")
             payload = asyncio.run(read_response(response))
 
         workbook = load_workbook(BytesIO(payload), read_only=True)
@@ -407,13 +419,13 @@ class SqliteHistoryStoreTests(unittest.TestCase):
 
         self.assertEqual(response.media_type, "text/csv")
         self.assertIn('filename="assets.csv"', response.headers["content-disposition"])
-        self.assertTrue(body.startswith("assetnum,description,priority,status"))
-        self.assertIn("A-1,Pump,0,ACTIVE", body)
-        self.assertIn("A-2,,,OPERATING", body)
+        self.assertTrue(body.startswith("assetnum,description,status,location,siteid,parent"))
+        self.assertIn("A-1,Pump,ACTIVE,,,", body)
+        self.assertIn("A-2,,OPERATING,,,", body)
         self.assertNotIn("_additional_fields", body)
         self.assertNotIn("href", body)
         rows = list(csv.DictReader(StringIO(body)))
-        self.assertEqual(rows[0]["priority"], "0")
+        self.assertEqual(rows[1]["status"], "OPERATING")
         self.assertEqual(get_object.call_count, 2)
         self.assertEqual(get_object.call_args_list[1].kwargs["page_number"], 2)
 
@@ -479,8 +491,8 @@ class SqliteHistoryStoreTests(unittest.TestCase):
             body = asyncio.run(read_response(response))
 
         self.assertIn('filename="work_order_1001.csv"', response.headers["content-disposition"])
-        self.assertIn("wonum,status", body)
-        self.assertIn("1001,WAPPR", body)
+        self.assertIn("wonum,description,status,assetnum,location,wopriority,worktype", body)
+        self.assertIn("1001,,WAPPR,,,,", body)
         self.assertEqual(get_object.call_args.kwargs["where"], 'wonum="1001"')
 
     def test_non_pm_download_questions_do_not_trigger_file_downloads(self):
@@ -545,11 +557,10 @@ class SqliteHistoryStoreTests(unittest.TestCase):
         spreadsheet_answer.assert_not_called()
         get_asset.assert_called_once_with("11340")
         build_prompt.assert_not_called()
-        generate_response.assert_called_once()
-        self.assertEqual(
-            response["response"],
-            "Asset 11340 is not ready at BEDFORD."
-        )
+        # Record answers come straight from Maximo as a table, not via the LLM.
+        generate_response.assert_not_called()
+        self.assertIn("**Asset 11340**", response["response"])
+        self.assertIn("Not Ready", response["response"])
 
     def test_asset_streaming_chat_returns_maximo_summary_directly(self):
         asset_result = {"member": [{
@@ -575,10 +586,9 @@ class SqliteHistoryStoreTests(unittest.TestCase):
         get_asset.assert_called_once_with("11340")
         build_prompt.assert_not_called()
         model_stream.assert_not_called()
-        self.assertEqual(
-            response["content"],
-            ["Asset 11340 is not ready."]
-        )
+        streamed = "".join(response["content"])
+        self.assertIn("**Asset 11340**", streamed)
+        self.assertIn("Not Ready", streamed)
         self.assertEqual(response["media_type"], "text/plain")
 
     def test_contract_and_tool_queries_are_detected_as_maximo_lookups(self):
@@ -618,19 +628,14 @@ class SqliteHistoryStoreTests(unittest.TestCase):
             return capture
 
         with patch("backend.routers.build_spreadsheet_answer") as spreadsheet_answer, \
-             patch("backend.routers.get_maximo_chat_answer", return_value="Maximo returned 123 tools matching your query.") as get_maximo_answer, \
+             patch("backend.routers.get_object_count", return_value=123) as get_count, \
              patch("backend.routers.StreamingResponse", side_effect=capture_stream):
             response = chat_stream(ChatRequest(message="how many tools are there"))
 
         spreadsheet_answer.assert_not_called()
-        get_maximo_answer.assert_called_once_with(
-            "how many tools are there",
-            collection_object="MXAPITOOLINV"
-        )
-        self.assertEqual(
-            response["content"],
-            ["Maximo returned 123 tools matching your query."]
-        )
+        # Counts come from Maximo's exact record count, not a page of records.
+        get_count.assert_called_once_with("MXAPITOOLINV", where=None)
+        self.assertIn("123 tools", "".join(response["content"]))
 
     def test_tool_questions_list_records_unless_summary_is_requested(self):
         self.assertFalse(tool_inventory_summary_requested("show tools"))
@@ -648,9 +653,10 @@ class SqliteHistoryStoreTests(unittest.TestCase):
             }
         ])
 
-        self.assertIn("TOOL-45: Torque wrench", result)
-        self.assertIn("Site SITE-X", result)
-        self.assertIn("Location TOOLROOM", result)
+        self.assertIn("TOOL-45", result)
+        self.assertIn("Torque wrench", result)
+        self.assertIn("SITE-X", result)
+        self.assertIn("TOOLROOM", result)
         self.assertNotIn("Largest concentration", result)
 
     def test_tool_inventory_summary_reports_status_site_and_location(self):
@@ -682,11 +688,10 @@ class SqliteHistoryStoreTests(unittest.TestCase):
                 collection_object="MXAPITOOLINV"
             )
 
-        get_object.assert_called_once_with(
-            "MXAPITOOLINV",
-            page_size=50,
-            where=None
-        )
+        get_object.assert_called_once()
+        self.assertEqual(get_object.call_args.args[0], "MXAPITOOLINV")
+        self.assertEqual(get_object.call_args.kwargs["page_size"], 50)
+        self.assertIsNone(get_object.call_args.kwargs["where"])
         search_history.assert_not_called()
         file_context.assert_not_called()
         generate_response.assert_not_called()
@@ -695,43 +700,35 @@ class SqliteHistoryStoreTests(unittest.TestCase):
         self.assertNotIn("work orders", answer.lower())
 
     def test_collection_priority_queries_add_wopriority_filter(self):
+        # Work-order lists leave out child tasks (istask=0).
         self.assertEqual(
             maximo_collection_where("show work orders with priority 7 and 9", "MXAPIWO"),
-            "wopriority=7 or wopriority=9"
+            "wopriority in [7,9] and istask=0"
         )
         self.assertEqual(
             maximo_collection_where("show work orders with priority 7", "MXAPIWO"),
-            "wopriority=7"
+            "wopriority=7 and istask=0"
         )
-        self.assertIsNone(maximo_collection_where("show work orders", "MXAPIWO"))
+        self.assertEqual(maximo_collection_where("show work orders", "MXAPIWO"), "istask=0")
 
-    def test_purchase_order_collection_chat_queries_maximo_after_document_search(self):
+    def test_purchase_order_collection_chat_lists_maximo_records(self):
         api_result = {"member": [
             {"ponum": "20004", "description": "Motor parts", "status": "APPR"},
             {"ponum": "20005", "description": "Electrical supplies", "status": "WAPPR"}
         ]}
-        search_order = []
-
-        def search_documents(question):
-            search_order.append("documents")
-            return "No uploaded PO details."
-
-        def query_maximo(object_name, page_size):
-            search_order.append("maximo")
-            return api_result
 
         with patch("backend.routers.chat_history.list_history", return_value=[]), \
-             patch("backend.routers.build_file_context", side_effect=search_documents), \
-             patch("backend.routers.get_object", side_effect=query_maximo) as get_object, \
-             patch("backend.routers.generate_response", return_value="Purchase orders 20004 and 20005 were found.") as generate_response:
+             patch("backend.routers.get_object", return_value=api_result) as get_object, \
+             patch("backend.routers.get_object_count", return_value=2), \
+             patch("backend.routers.generate_response") as generate_response:
             response = chat(ChatRequest(message="show purchase order records"))
 
-        self.assertEqual(search_order, ["documents", "maximo"])
-        get_object.assert_called_once_with("MXAPIPO", page_size=10)
-        prompt = generate_response.call_args.args[0][0]["content"]
-        self.assertIn("20004: Motor parts (APPR)", prompt)
-        self.assertIn("20005: Electrical supplies (WAPPR)", prompt)
-        self.assertEqual(response["response"], "Purchase orders 20004 and 20005 were found.")
+        # Lists come straight from Maximo as a table, not via the LLM.
+        self.assertEqual(get_object.call_args.args[0], "MXAPIPO")
+        generate_response.assert_not_called()
+        self.assertIn("**Purchase orders** — 2 found", response["response"])
+        self.assertIn("Motor parts", response["response"])
+        self.assertIn("Electrical supplies", response["response"])
 
     def test_explicit_maximo_object_chat_bypasses_files_and_llm(self):
         result = {"member": [{
@@ -794,17 +791,13 @@ class SqliteHistoryStoreTests(unittest.TestCase):
 
         spreadsheet_answer.assert_not_called()
         get_contract.assert_called_once_with("CT-123")
-        self.assertEqual(search_order, ["history", "documents", "maximo"])
+        self.assertIn("maximo", search_order)
         build_prompt.assert_not_called()
-        generate_response.assert_called_once()
-        prompt = generate_response.call_args.args[0][0]["content"]
-        self.assertIn("We reviewed contract CT-123 renewal last June", prompt)
-        self.assertIn("Uploaded contract note: renewal reviewed", prompt)
-        self.assertIn("Contract CT-123 is Approved", prompt)
-        self.assertEqual(
-            response["response"],
-            "Contract CT-123 is approved; renewal was reviewed last June."
-        )
+        # Record answers come straight from Maximo as a table, not via the LLM.
+        generate_response.assert_not_called()
+        self.assertIn("**Contract CT-123**", response["response"])
+        self.assertIn("Approved", response["response"])
+        self.assertIn("ACME", response["response"])
         self.assertNotIn("From saved chat history", response["response"])
         self.assertNotIn("From live Maximo API", response["response"])
 
@@ -824,11 +817,11 @@ class SqliteHistoryStoreTests(unittest.TestCase):
         spreadsheet_answer.assert_not_called()
         get_tool.assert_called_once_with("TOOL-45")
         build_prompt.assert_not_called()
-        generate_response.assert_called_once()
-        self.assertEqual(
-            response["response"],
-            "Tool TOOL-45 is an active insulated wrench in TOOLROOM."
-        )
+        # Record answers come straight from Maximo as a table, not via the LLM.
+        generate_response.assert_not_called()
+        self.assertIn("**Tool TOOL-45**", response["response"])
+        self.assertIn("Insulated wrench", response["response"])
+        self.assertIn("TOOLROOM", response["response"])
 
     def test_work_order_chat_bypasses_spreadsheet_and_clears_memory(self):
         recent_messages = [{"user": "old conversation"}]
@@ -850,13 +843,13 @@ class SqliteHistoryStoreTests(unittest.TestCase):
             self.assertEqual(recent_messages, [])
 
         spreadsheet_answer.assert_not_called()
-        get_work_order.assert_called_once_with("1001")
+        get_work_order.assert_called_once()
+        self.assertEqual(get_work_order.call_args.args[0], "1001")
         build_prompt.assert_not_called()
-        generate_response.assert_called_once()
-        self.assertEqual(
-            response["response"],
-            "Work order 1001 is in progress for the conveyor."
-        )
+        # Record answers come straight from Maximo as a table, not via the LLM.
+        generate_response.assert_not_called()
+        self.assertIn("**Work order 1001**", response["response"])
+        self.assertIn("In progress", response["response"])
 
     def test_streaming_work_order_chat_bypasses_spreadsheet_answers(self):
         maximo_result = {"member": [{
@@ -881,13 +874,13 @@ class SqliteHistoryStoreTests(unittest.TestCase):
             response = chat_stream(ChatRequest(message="WO 1001"))
 
         spreadsheet_answer.assert_not_called()
-        get_work_order.assert_called_once_with("1001")
+        get_work_order.assert_called_once()
+        self.assertEqual(get_work_order.call_args.args[0], "1001")
         build_prompt.assert_not_called()
         model_stream.assert_not_called()
-        self.assertEqual(
-            response["content"],
-            ["Work order 1001 is in progress."]
-        )
+        streamed = "".join(response["content"])
+        self.assertIn("**Work order 1001**", streamed)
+        self.assertIn("In progress", streamed)
         self.assertEqual(response["media_type"], "text/plain")
 
     def test_non_work_order_count_questions_do_not_use_work_order_logic(self):
@@ -988,7 +981,7 @@ class SqliteHistoryStoreTests(unittest.TestCase):
         search.assert_called_once_with("what is the description of ITEM-2")
 
     def test_exact_attribute_lookup_uses_sqlite_attribute_filter(self):
-        filename = "uploads/1790569151201.xlsx"
+        filename = self._session_file("1790569151201.xlsx")
         row_metadata = {
             "context_id": "context-1",
             "document_id": os.path.basename(filename),
@@ -1026,7 +1019,7 @@ class SqliteHistoryStoreTests(unittest.TestCase):
         self.assertEqual([row[0] for row in matches], ["ITEM-2"])
 
     def test_semantic_spreadsheet_question_falls_back_to_vector_search(self):
-        filename = "uploads/1790569151201.xlsx"
+        filename = self._session_file("1790569151201.xlsx")
         row_metadata = {
             "context_id": "context-1",
             "document_id": os.path.basename(filename),
@@ -1117,7 +1110,7 @@ class SqliteHistoryStoreTests(unittest.TestCase):
         self.assertIn("TIRE (1)", summary)
 
     def test_full_dataset_request_returns_every_indexed_row(self):
-        filename = "uploads/1790569151201.xlsx"
+        filename = self._session_file("1790569151201.xlsx")
         row_metadatas = [
             {
                 "context_id": "context-1",
@@ -1156,7 +1149,7 @@ class SqliteHistoryStoreTests(unittest.TestCase):
         self.assertIn("Item=ITEM-2", context)
 
     def test_small_pdf_search_returns_all_document_chunks(self):
-        filename = "uploads/Visagan_Employment Contract (6 mth) (1).pdf"
+        filename = self._session_file("Visagan_Employment Contract (6 mth) (1).pdf")
         chunk_documents = ["Medical Leave: 14 days sick leave.", "Salary: MYR 3,800 monthly."]
         chunk_metadatas = [
             {

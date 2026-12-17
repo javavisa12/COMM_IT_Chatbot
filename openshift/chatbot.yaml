@@ -1,0 +1,93 @@
+# Chatbot on OpenShift: storage, the app itself, an internal Service and a
+# public HTTPS Route. Apply with: oc apply -f openshift/chatbot.yaml
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: chatbot-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chatbot
+  labels: {app: chatbot}
+  annotations:
+    # Redeploy automatically whenever a new image is built.
+    image.openshift.io/triggers: >-
+      [{"from":{"kind":"ImageStreamTag","name":"chatbot:latest"},
+        "fieldPath":"spec.template.spec.containers[?(@.name==\"chatbot\")].image"}]
+spec:
+  # One replica only: chats live in SQLite and sessions are kept in memory.
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: chatbot}
+  template:
+    metadata:
+      labels: {app: chatbot}
+    spec:
+      containers:
+        - name: chatbot
+          image: chatbot:latest
+          ports:
+            - containerPort: 8000
+          env:
+            # Where the model server (runmodel.py) is. deploy.sh fills this in.
+            - name: LLM_SERVER_URL
+              value: "http://10.10.100.50:8001"
+          volumeMounts:
+            - name: data
+              mountPath: /var/chatbot
+            # Your .env, stored as an OpenShift Secret, appears as the app's .env file.
+            - name: env
+              mountPath: /opt/app-root/src/.env
+              subPath: .env
+              readOnly: true
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 2Gi}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: chatbot-data}
+        - name: env
+          secret: {secretName: chatbot-env}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chatbot
+  labels: {app: chatbot}
+spec:
+  selector: {app: chatbot}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: chatbot
+  labels: {app: chatbot}
+  annotations:
+    # Streaming answers can take a while.
+    haproxy.router.openshift.io/timeout: 300s
+spec:
+  to: {kind: Service, name: chatbot}
+  port: {targetPort: http}
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

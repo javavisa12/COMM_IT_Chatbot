@@ -14,14 +14,26 @@ from collections import Counter
 # Configuration
 # ---------------------------------------------------------------------------
 
-urllib3.disable_warnings()
-
-BASE_URL = "https://web.manage.demo.apps.mas9.eam-commit.com/maximo"
-
 PROJECT_DIR = Path(__file__).resolve().parent
 MAXIMO_OBJECTS_FILE = PROJECT_DIR / "apis.txt"
 
 load_dotenv(PROJECT_DIR / ".env")
+
+BASE_URL = (
+    os.getenv(
+        "MAXIMO_BASE_URL",
+        "https://web.manage.demo.apps.mas9.eam-commit.com/maximo",
+    ).strip().rstrip("/")
+)
+VERIFY_SSL = os.getenv("MAXIMO_VERIFY_SSL", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+
+if not VERIFY_SSL:
+    urllib3.disable_warnings()
 
 
 MAXIMO_OBJECTS = {
@@ -141,6 +153,32 @@ def _validate_select(select):
         raise ValueError("Maximo select contains an invalid field")
 
 
+def _normalize_order_by(order_by):
+    """Validate order_by and return it in OSLC form ("+field" / "-field").
+
+    Maximo's oslc.orderBy only accepts +/- prefixes (HTTP 400 for
+    "field asc"), so "field asc|desc" is accepted and converted.
+    """
+
+    order_fields = [part.strip() for part in order_by.split(",") if part.strip()]
+    normalized = []
+    for field in order_fields:
+        match = re.fullmatch(
+            r"([+-]?)([A-Za-z][A-Za-z0-9_]*)(?:\s+(asc|desc))?",
+            field,
+            re.IGNORECASE
+        )
+        if not match or (match.group(1) and match.group(3)):
+            raise ValueError("Maximo order_by contains an invalid field")
+        sign = match.group(1)
+        if not sign:
+            sign = "-" if (match.group(3) or "").lower() == "desc" else "+"
+        normalized.append(f"{sign}{match.group(2)}")
+    if not normalized:
+        raise ValueError("Maximo order_by contains an invalid field")
+    return ",".join(normalized)
+
+
 def _validate_identifier_field(identifier_field):
     """Validate a Maximo identifier field name."""
 
@@ -228,16 +266,7 @@ def get_object(
     if order_by is not None:
         if not isinstance(order_by, str) or not order_by.strip():
             raise ValueError("Maximo order_by must be a non-empty field name")
-        order_fields = [part.strip() for part in order_by.split(",") if part.strip()]
-        if not order_fields or any(
-            not re.fullmatch(
-                r"[A-Za-z][A-Za-z0-9_]*(?:\s+(?:asc|desc))?",
-                field,
-                re.IGNORECASE
-            )
-            for field in order_fields
-        ):
-            raise ValueError("Maximo order_by contains an invalid field")
+        order_by = _normalize_order_by(order_by)
 
     # Validate API key.
     if not API_KEY:
@@ -305,7 +334,7 @@ def get_object(
             url,
             headers=HEADERS,
             params=params,
-            verify=False,
+            verify=VERIFY_SSL,
             timeout=30,
         )
 
@@ -325,7 +354,7 @@ def get_object(
                 url,
                 headers=HEADERS,
                 params=fallback_params,
-                verify=False,
+                verify=VERIFY_SSL,
                 timeout=30,
             )
 
@@ -347,7 +376,7 @@ def get_object(
         f"in {elapsed:.2f}s"
     )
 
-    if response.status_code >= 400:
+    if isinstance(response.status_code, int) and response.status_code >= 400:
         print("MAXIMO ERROR BODY:")
         print(response.text)
 
@@ -357,8 +386,8 @@ def get_object(
     # Parse JSON.
     result = response.json()
 
-    # Log record count.
-    members = result.get("member", [])
+    # Log record count (group-by queries return a plain list).
+    members = result.get("member", []) if isinstance(result, dict) else result
 
     print(
         f"[Maximo API] Records returned: "
@@ -367,44 +396,151 @@ def get_object(
 
     return result
 
+
 def change_tool_status(
     itemnum: str | None = None,
-    status: str = "NOTACTIVE"
+    status: str | dict = "NOTACTIVE",
 ):
-    payload = {
-        "status": status
-    }
+    """Change the status of a Maximo tool inventory item (MXAPITOOLINV)."""
 
-    if itemnum:
-        return change_tool_status(itemnum, payload)
+    if not itemnum:
+        raise ValueError("itemnum is required to update tool status")
 
-    raise ValueError(
-        "Bulk update implementation required"
+    target_status = (
+        status.get("status", "NOTACTIVE")
+        if isinstance(status, dict)
+        else status
     )
+    target_status = str(target_status or "").strip().upper()
+    if not target_status:
+        raise ValueError("status is required to update tool status")
+
+    tool = get_tool(itemnum)
+    members = tool.get("member", [])
+    if not members:
+        raise ValueError(f"Tool {itemnum} not found")
+
+    results = []
+    for record in members:
+        href = record.get("href")
+        if not href:
+            continue
+
+        response = requests.post(
+            f"{href}?lean=1",
+            headers={
+                **HEADERS,
+                "x-method-override": "PATCH",
+                "patchtype": "MERGE",
+                "Content-Type": "application/json",
+            },
+            json={
+                "status": target_status,
+                "statusiface": True,
+            },
+            verify=VERIFY_SSL,
+            timeout=30,
+        )
+        if not response.ok:
+            try:
+                error = response.json()
+                return {
+                    "success": False,
+                    "itemnum": itemnum,
+                    "message": error.get("Error", {}).get("message", response.text),
+                }
+            except Exception:
+                response.raise_for_status()
+        results.append({
+            "siteid": record.get("siteid"),
+            "location": record.get("location"),
+        })
+
+    if not results:
+        raise ValueError(f"Tool {itemnum} has no updatable Maximo href")
+
+    updated = get_tool(itemnum)
+    updated_members = updated.get("member", [])
+    final_status = (
+        updated_members[0].get("status", target_status)
+        if updated_members
+        else target_status
+    )
+
+    return {
+        "success": True,
+        "itemnum": itemnum,
+        "status": final_status,
+        "updated_locations": results,
+    }
 # ---------------------------------------------------------------------------
 # Count records
 # ---------------------------------------------------------------------------
 
 def get_object_count(object_name, where=None):
-    # Ask Maximo for the total directly; fall back to a correct page walk.
-    result = get_object(object_name=object_name, page_size=1, where=where,
-                        page_number=1, extra_params={"collectioncount": 1})
+    """Return the exact record count using collectioncount=1 with page-walk fallback."""
+
+    select_field = "wonum" if object_name == "MXAPIWO" else None
+    result = get_object(
+        object_name=object_name,
+        page_size=MAX_PAGE_SIZE,
+        where=where,
+        page_number=1,
+        select=select_field,
+        extra_params={"collectioncount": 1},
+    )
     info = result.get("responseInfo") or result.get("responseinfo") or {}
     total = info.get("totalCount") or info.get("totalcount")
     if total is not None:
         return int(total)
 
-    # Fallback: same page size on every page, so nothing is skipped.
-    total, page = 0, 1
+    # Fallback: already fetched page 1, so accumulate it and follow nextPage.
+    total = len(result.get("member", []))
+    page = 2
     while True:
-        result = get_object(object_name=object_name, page_size=MAX_PAGE_SIZE,
-                            where=where, page_number=page,
-                            select="wonum" if object_name == "MXAPIWO" else None)
-        total += len(result.get("member", []))
-        info = result.get("responseInfo") or result.get("responseinfo") or {}
         if not (info.get("nextPage") or info.get("nextpage")):
             return total
+        result = get_object(
+            object_name=object_name,
+            page_size=MAX_PAGE_SIZE,
+            where=where,
+            page_number=page,
+            select=select_field,
+        )
+        total += len(result.get("member", []))
+        info = result.get("responseInfo") or result.get("responseinfo") or {}
         page += 1
+
+
+def group_count(object_name, column, where=None, limit=10):
+    """Return [(value, count)] for the most common values of `column`.
+
+    Uses Maximo's server-side group-by (gbcols=<column>,count.*), so it is a
+    single fast request instead of downloading every record. Rows where the
+    column is empty are skipped.
+    """
+
+    if not isinstance(column, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", column):
+        raise ValueError("Maximo group-by column is invalid")
+    if not isinstance(limit, int) or not 1 <= limit <= MAX_PAGE_SIZE - 1:
+        raise ValueError("Maximo group-by limit is invalid")
+
+    result = get_object(
+        object_name=object_name,
+        # One extra row in case the empty-value group is among the top ones.
+        page_size=limit + 1,
+        where=where,
+        extra_params={"gbcols": f"{column},count.*", "gbsortby": "-count"},
+    )
+    rows = result if isinstance(result, list) else result.get("member", [])
+    counts = [
+        (row.get(column), int(row.get("count") or 0))
+        for row in rows
+        if row.get(column) not in (None, "")
+    ]
+    return counts[:limit]
+
+
 # ---------------------------------------------------------------------------
 # Fetch one record
 # ---------------------------------------------------------------------------
@@ -660,7 +796,7 @@ def create_work_order(
         },
         params={"lean": "1"},
         json=payload,
-        verify=False,
+        verify=VERIFY_SSL,
         timeout=30,
     )
 
@@ -767,7 +903,7 @@ def update_work_order(
             ),
         },
         json=payload,
-        verify=False,
+        verify=VERIFY_SSL,
         timeout=30,
     )
 
@@ -816,13 +952,350 @@ def change_work_order_status(
     wonum: str,
     status: str
 ):
-    return update_work_order(
-        wonum=wonum,
-        siteid="BEDFORD",
-        fields={
-            "status": status
-        }
+
+    wo = get_work_order(wonum)
+
+    members = wo.get("member", [])
+
+    if not members:
+        raise ValueError(
+            f"Work Order {wonum} not found"
+        )
+
+    record = members[0]
+
+    href = record["href"]
+
+    response = requests.post(
+    f"{href}?lean=1",
+    headers={
+        **HEADERS,
+        "x-method-override": "PATCH",
+        "patchtype": "MERGE",
+        "Content-Type": "application/json"
+    },
+    json={
+        "status": status,
+        "statusiface": True
+    },
+    verify=VERIFY_SSL
     )
+
+    print("STATUS:", response.status_code)
+    print("BODY:", response.text)
+
+    if not response.ok:
+        return {
+            "success": False,
+            "message": response.text
+        }
+
+    print("STATUS:", response.status_code)
+    print("BODY:", response.text)
+
+    response.raise_for_status()
+
+    updated = get_work_order(wonum)
+
+    return {
+        "success": True,
+        "wonum": wonum,
+        "status": updated["member"][0]["status"]
+    }
+
+
+# ---------------------------------------------------------------------------
+# Work-order lifecycle: status domain, approval, workflow, status history
+# ---------------------------------------------------------------------------
+
+# Internal (MAXVALUE) statuses. Sites can add synonyms (e.g. WPCOND = APPR),
+# so always compare internal values, never the raw status.
+WO_STATUS_DEFAULTS = {
+    "WAPPR": ("WAPPR", "Waiting on approval"), "APPR": ("APPR", "Approved"),
+    "WSCH": ("WSCH", "Waiting to be scheduled"), "WMATL": ("WMATL", "Waiting on material"),
+    "INPRG": ("INPRG", "In progress"), "COMP": ("COMP", "Completed"), "CLOSE": ("CLOSE", "Closed"),
+    "CAN": ("CAN", "Canceled"), "HISTEDIT": ("HISTEDIT", "Edited in history"),
+}
+# Internal statuses that can still move to APPR.
+WO_APPROVABLE_STATUSES = {"WAPPR", "WSCH", "WMATL"}
+WO_APPROVE_SELECT = ("workorderid,wonum,siteid,status,description,worktype,wopriority,"
+                     "assetnum,location,reportedby,reportdate")
+_WO_STATUS_CACHE = {"at": 0.0, "values": None}
+
+
+def wo_status_domain():
+    """{status value: (internal value, description)} from Maximo's WOSTATUS domain (cached 1 h)."""
+    if _WO_STATUS_CACHE["values"] and time.time() - _WO_STATUS_CACHE["at"] < 3600:
+        return _WO_STATUS_CACHE["values"]
+    values = dict(WO_STATUS_DEFAULTS)
+    try:
+        response = requests.get(
+            f"{BASE_URL.rstrip('/')}/api/os/mxapidomain", headers=HEADERS, verify=VERIFY_SSL, timeout=30,
+            params={"lean": 1, "oslc.where": 'domainid="WOSTATUS"',
+                    "oslc.select": "domainid,synonymdomain{value,maxvalue,description}"},
+        )
+        response.raise_for_status()
+        for member in response.json().get("member", []):
+            for row in member.get("synonymdomain", []):
+                if row.get("value"):
+                    values[row["value"].upper()] = ((row.get("maxvalue") or row["value"]).upper(),
+                                                    row.get("description") or row["value"])
+    except Exception as error:  # fall back to the standard values
+        print(f"[WOSTATUS] domain lookup failed, using defaults: {error}")
+    _WO_STATUS_CACHE.update(at=time.time(), values=values)
+    return values
+
+
+def internal_wo_status(status):
+    status = (status or "").upper()
+    return wo_status_domain().get(status, (status, status))[0]
+
+
+def wo_status_label(status):
+    """'WPCOND – Waiting on plant cond' style label."""
+    status = (status or "").upper()
+    description = wo_status_domain().get(status, (status, ""))[1]
+    return f"{status} – {description}" if description and description.upper() != status else status
+
+
+def find_work_order(wonum: str, siteid: str = None, select: str = WO_APPROVE_SELECT):
+    """Exactly one work order, as (record, problem). Asks for the site when the number is ambiguous."""
+    wonum = str(wonum).strip()
+    _validate_identifier(wonum)
+    where = f'wonum="{wonum}"'
+    if siteid:
+        _validate_identifier(siteid)
+        where += f' and siteid="{str(siteid).strip().upper()}"'
+    members = get_object("MXAPIWO", where=where, select=select, page_size=10).get("member", [])
+    if not members:
+        at = f" at site {str(siteid).upper()}" if siteid else ""
+        return None, f"Work order {wonum} was not found{at}."
+    if len(members) > 1:
+        sites = ", ".join(sorted({m.get("siteid") or "?" for m in members}))
+        return None, (f"Work order {wonum} exists at more than one site ({sites}). "
+                      f"Say which one, e.g. \"work order {wonum} at {members[0].get('siteid')}\".")
+    return members[0], None
+
+
+def find_work_order_for_approval(wonum: str, siteid: str = None):
+    """Look up a work order before approving it.
+
+    Returns (record, problem). `problem` is a plain-language reason it cannot be
+    approved (not found, several sites, already approved, wrong status), else None.
+    """
+    record, problem = find_work_order(wonum, siteid)
+    if problem:
+        return None, problem
+    status = (record.get("status") or "").upper()
+    internal = internal_wo_status(status)
+    if internal == "APPR":
+        alias = "" if status == "APPR" else f" (its status {wo_status_label(status)} counts as approved)"
+        return record, f"Work order {record['wonum']} is already approved{alias}."
+    if internal not in WO_APPROVABLE_STATUSES:
+        return record, (f"Work order {record['wonum']} cannot be approved – its status is "
+                        f"{wo_status_label(status) or 'unknown'}. Only work orders waiting for approval, "
+                        f"scheduling or material can be approved.")
+    return record, None
+
+
+# ----------------------------------------------------------------- workflow
+
+ASSIGNMENT_SELECT = ("wfassignmentid,assignid,assigncode,assignstatus,description,processname,nodeid,"
+                     "ownertable,ownerid,ownerdescription,app,startdate,duedate,origperson,href,"
+                     "wfaction{actionid,instruction,ispositive}")
+
+
+def _assignment_query(where):
+    response = requests.get(
+        f"{BASE_URL.rstrip('/')}/api/os/mxapiwfassignment", headers=HEADERS, verify=VERIFY_SSL, timeout=60,
+        params={"lean": 1, "oslc.where": where, "oslc.select": ASSIGNMENT_SELECT, "oslc.pageSize": 100},
+    )
+    response.raise_for_status()
+    return response.json().get("member", [])
+
+
+def get_active_wf_assignments(ownertable=None, ownerid=None):
+    """Active workflow assignments visible to the API user (its inbox), optionally for one record."""
+    where = 'assignstatus="ACTIVE"'
+    if ownertable:
+        _validate_identifier(ownertable)
+        where += f' and ownertable="{ownertable.upper()}"'
+    if ownerid is not None:
+        where += f" and ownerid={int(ownerid)}"
+    return _assignment_query(where)
+
+
+def work_order_assignments(record):
+    """Active workflow assignments on a work-order record (needs workorderid)."""
+    if not record or record.get("workorderid") is None:
+        return []
+    return get_active_wf_assignments("WORKORDER", record["workorderid"])
+
+
+def _maximo_host_ok(url):
+    """Only follow URLs that point at our Maximo (workflow 'location' answers)."""
+    from urllib.parse import urlsplit as _split
+    base = _split(BASE_URL).hostname or ""
+    host = _split(url or "").hostname or ""
+    domain = base.split(".", 1)[-1]
+    return bool(host) and (host == base or host.endswith("." + domain)) and str(url).startswith("https://")
+
+
+def _workflow_response(response):
+    """Interpret a completeAssignment / choice response."""
+    if not response.ok:
+        return {"success": False, "message": f"Maximo refused: {_maximo_error_message(response)}"}
+    try:
+        body = response.json() if response.text.strip() else {}
+    except ValueError:
+        body = {}
+    location = response.headers.get("Location") or response.headers.get("location")
+    members = body.get("member") if isinstance(body, dict) else None
+    if isinstance(members, list) and members and all("actionid" in m for m in members):
+        return {"success": True, "needs_choice": True, "location": location,
+                "options": [{"actionid": str(m["actionid"]), "instruction": m.get("instruction") or str(m["actionid"])}
+                            for m in members]}
+    if isinstance(body, dict) and str(body.get("internalnodetype", "")).upper() == "WFINTERACTION":
+        return {"success": True, "interaction": True, "location": location,
+                "message": "The workflow is waiting for a step in the Maximo screen (interaction node). "
+                           "Open the record in Maximo to continue."}
+    return {"success": True}
+
+
+def _workflow_outcome(result, record):
+    """Add the work order's status and the workflow's next step after routing."""
+    try:
+        fresh, _ = find_work_order(record["wonum"], record["siteid"])
+        result["status"] = (fresh or {}).get("status")
+        result["next_assignments"] = [
+            {"task": a.get("description"), "assignee": a.get("assigncode"), "process": a.get("processname")}
+            for a in work_order_assignments(fresh)
+        ]
+    except Exception as error:
+        result["status_error"] = str(error)
+    return result
+
+
+def route_workflow(wonum: str, siteid: str = None, accept: bool = True, memo: str = ""):
+    """Complete the active workflow assignment on a work order (accept = positive action).
+
+    If the next workflow node is an input node, Maximo answers with choices;
+    they come back as needs_choice/options/location for choose_workflow_option.
+    """
+    record, problem = find_work_order(wonum, siteid)
+    base = {"wonum": str(wonum).strip(), "siteid": (record or {}).get("siteid") or siteid,
+            "description": (record or {}).get("description"), "previous_status": (record or {}).get("status"),
+            "accepted": bool(accept), "memo": memo or ""}
+    if problem:
+        return {**base, "success": False, "message": problem}
+    assignments = work_order_assignments(record)
+    if not assignments:
+        return {**base, "success": False,
+                "message": f"Work order {record['wonum']} has no active workflow assignment."}
+    assignment = assignments[0]
+    base.update(process=assignment.get("processname"), task=assignment.get("description"),
+                assignee=assignment.get("assigncode"))
+    response = requests.post(
+        f"{assignment['href']}?action=wsmethod:completeAssignment&lean=1",
+        headers={**HEADERS, "x-method-override": "PATCH", "Content-Type": "application/json"},
+        json={"memo": memo or ("Accepted" if accept else "Rejected") + " from the Maximo chatbot",
+              "accepted": bool(accept)},
+        verify=VERIFY_SSL, timeout=60,
+    )
+    result = {**base, **_workflow_response(response)}
+    if result.get("needs_choice") and not _maximo_host_ok(result.get("location")):
+        result.update(success=False, needs_choice=False,
+                      message="Maximo offered workflow choices but no usable address to answer them. "
+                              "Finish this step in Maximo.")
+    return _workflow_outcome(result, record) if result.get("success") else result
+
+
+def choose_workflow_option(wonum: str, siteid: str, location: str, actionid: str, memo: str = ""):
+    """Answer a workflow input node (after route_workflow returned options)."""
+    record, problem = find_work_order(wonum, siteid)
+    base = {"wonum": str(wonum).strip(), "siteid": siteid, "actionid": str(actionid), "memo": memo or ""}
+    if problem:
+        return {**base, "success": False, "message": problem}
+    if not _maximo_host_ok(location):
+        return {**base, "success": False, "message": "That workflow choice address is not on this Maximo server."}
+    response = requests.post(
+        location if "lean=" in location else f"{location}{'&' if '?' in location else '?'}lean=1",
+        headers={**HEADERS, "x-method-override": "PATCH", "Content-Type": "application/json"},
+        json={"actionid": str(actionid), "memo": memo or "Chosen from the Maximo chatbot"},
+        verify=VERIFY_SSL, timeout=60,
+    )
+    result = {**base, **_workflow_response(response)}
+    return _workflow_outcome(result, record) if result.get("success") else result
+
+
+def get_wo_status_history(wonum: str, siteid: str = None):
+    """(record, history rows oldest first, problem) for a work order."""
+    record, problem = find_work_order(wonum, siteid)
+    if problem:
+        return None, [], problem
+    response = requests.get(
+        f"{BASE_URL.rstrip('/')}/api/os/mxapiwodetail", headers=HEADERS, verify=VERIFY_SSL, timeout=60,
+        params={"lean": 1, "oslc.where": f'wonum="{record["wonum"]}" and siteid="{record["siteid"]}"',
+                "oslc.select": "wonum,rel.wostatus{status,changedate,changeby,memo}"},
+    )
+    response.raise_for_status()
+    members = response.json().get("member", [])
+    rows = (members[0].get("wostatus") if members else None) or []
+    rows.sort(key=lambda row: row.get("changedate") or "")
+    return record, rows, None
+
+
+def _maximo_error_message(response):
+    try:
+        error = response.json().get("Error", {})
+        return error.get("message") or response.text
+    except ValueError:
+        return response.text
+
+
+def approve_work_order(wonum: str, siteid: str = None):
+    """Change a work order to APPR, after checking it is waiting for approval.
+
+    Returns {"success", "wonum", "siteid", "previous_status", "status",
+    "description", "message"}. Maximo errors (e.g. workflow or permission
+    rules) come back as success=False with Maximo's own message.
+    """
+    record, problem = find_work_order_for_approval(wonum, siteid)
+    base = {"wonum": str(wonum).strip(), "siteid": (record or {}).get("siteid") or siteid,
+            "description": (record or {}).get("description"),
+            "previous_status": (record or {}).get("status")}
+    if problem:
+        return {**base, "success": False, "status": base["previous_status"], "message": problem}
+    assignments = work_order_assignments(record)
+    if assignments:
+        a = assignments[0]
+        return {**base, "success": False, "status": base["previous_status"],
+                "message": (f"Work order {record['wonum']} is in workflow {a.get('processname')} "
+                            f"(task \"{a.get('description')}\", assigned to {a.get('assigncode')}). "
+                            f"Approve it by routing the workflow (route_workflow), not by changing the status.")}
+
+    href = record["href"]
+    response = requests.post(
+        f"{href}?lean=1",
+        headers={**HEADERS, "x-method-override": "PATCH", "patchtype": "MERGE",
+                 "Content-Type": "application/json"},
+        json={"status": "APPR", "statusiface": True},
+        verify=VERIFY_SSL,
+        timeout=60,
+    )
+    if not response.ok:
+        return {**base, "success": False, "status": base["previous_status"],
+                "message": f"Maximo refused the approval: {_maximo_error_message(response)}"}
+
+    # Read the status back rather than trusting the PATCH.
+    refreshed = requests.get(f"{href}?lean=1&oslc.select=status", headers=HEADERS,
+                             verify=VERIFY_SSL, timeout=60)
+    status = refreshed.json().get("status") if refreshed.ok else None
+    if status and status.upper() != "APPR":
+        return {**base, "success": False, "status": status,
+                "message": f"Maximo accepted the request but the status is still {status}."}
+    return {**base, "success": True, "status": status or "APPR",
+            "message": "Work order approved."}
 
 
 def add_work_log(
@@ -850,7 +1323,7 @@ def add_work_log(
             "Content-Type": "application/json"
         },
         json=payload,
-        verify=False,
+        verify=VERIFY_SSL,
         timeout=30
     )
 
@@ -912,7 +1385,7 @@ def create_record(object_name, payload, id_field=None):
         headers={**HEADERS, "Content-Type": "application/json"},
         params={"lean": "1"},
         json=payload,
-        verify=False,
+        verify=VERIFY_SSL,
         timeout=30,
     )
 
@@ -945,7 +1418,7 @@ def create_record(object_name, payload, id_field=None):
                 location,
                 headers=HEADERS,
                 params={"lean": "1"},
-                verify=False,
+                verify=VERIFY_SSL,
                 timeout=30,
             )
             if read_back.ok and read_back.text.strip():
@@ -1185,8 +1658,11 @@ def create_sr(
     if reportedby:
         payload["reportedby"] = reportedby
 
-    if priority:
-        payload["priority"] = priority
+    if priority is not None:
+        try:
+            payload["reportedpriority"] = int(priority)
+        except (TypeError, ValueError):
+            payload["reportedpriority"] = priority
 
     result = create_record(
         "MXAPISR",
@@ -1208,7 +1684,8 @@ def create_sr(
             or record.get("srnum")
         ),
         "description": record.get("description"),
-        "priority": record.get("priority"),
+        "priority": record.get("reportedpriority") or record.get("priority"),
+        "reportedpriority": record.get("reportedpriority"),
         "status": record.get("status"),
         "reportedby": record.get("reportedby"),
         "owner": record.get("owner"),
@@ -1304,27 +1781,55 @@ def approve_po(ponum: str):
 
     record = members[0]
 
-    payload = {
-        "status": "APPR",
-        "siteid": record.get("siteid"),
-        "vendor": record.get("vendor")
-    }
-
-    url = f"{BASE_URL}/api/os/MXAPIPO"
+    href = record["href"]
 
     response = requests.post(
-        url,
+        f"{href}?lean=1",
         headers={
             **HEADERS,
+            "x-method-override": "PATCH",
+            "patchtype": "MERGE",
             "Content-Type": "application/json"
         },
-        params={
-            "lean": "1",
-            "oslc.where": f'ponum="{ponum}"'
+        json={
+            "status": "APPR",
+            "statusiface": True
         },
-        json=payload,
-        verify=False,
-        timeout=30
+        verify=VERIFY_SSL
+    )
+
+    response.raise_for_status()
+
+    updated = get_purchase_order(ponum)
+
+    return {
+        "success": True,
+        "ponum": ponum,
+        "status": updated["member"][0]["status"],
+        "message": "Purchase Order approved successfully"
+    }
+
+def reject_po(ponum: str):
+
+    po = get_purchase_order(ponum)
+
+    record = po["member"][0]
+
+    href = record["href"]
+
+    response = requests.post(
+        f"{href}?lean=1",
+        headers={
+            **HEADERS,
+            "x-method-override": "PATCH",
+            "patchtype": "MERGE",
+            "Content-Type": "application/json"
+        },
+        json={
+            "status": "CAN",
+            "statusiface": True
+        },
+        verify=VERIFY_SSL
     )
 
     response.raise_for_status()
@@ -1332,7 +1837,110 @@ def approve_po(ponum: str):
     return {
         "success": True,
         "ponum": ponum,
-        "status": "APPR",
-        "message": "Purchase Order approved successfully"
+        "status": "CAN"
     }
+
+
+def change_po_status(
+    ponum: str,
+    status: str
+):
+
+    po = get_purchase_order(ponum)
+
+    members = po.get("member", [])
+
+    if not members:
+        raise ValueError(
+            f"PO {ponum} not found"
+        )
+
+    record = members[0]
+
+    href = record["href"]
+
+    response = requests.post(
+        f"{href}?lean=1",
+        headers={
+            **HEADERS,
+            "x-method-override": "PATCH",
+            "patchtype": "MERGE",
+            "Content-Type": "application/json"
+        },
+        json={
+            "status": status,
+            "statusiface": True
+        },
+        verify=VERIFY_SSL
+    )
+
+    if not response.ok:
+        try:
+            error = response.json()
+
+            return {
+                "success": False,
+                "ponum": ponum,
+                "message": error["Error"]["message"]
+            }
+
+        except Exception:
+            response.raise_for_status()
+
+    updated = get_purchase_order(ponum)
+
+    return {
+        "success": True,
+        "ponum": ponum,
+        "status": updated["member"][0]["status"]
+    }
+
+
+def change_pr_status(
+    prnum: str,
+    status: str
+):
+
+    pr = get_pr(prnum)
+
+    members = pr.get("member", [])
+
+    if not members:
+        raise ValueError(
+            f"PR {prnum} not found"
+        )
+
+    record = members[0]
+
+    href = record["href"]
+
+    response = requests.post(
+        f"{href}?lean=1",
+        headers={
+            **HEADERS,
+            "x-method-override": "PATCH",
+            "patchtype": "MERGE",
+            "Content-Type": "application/json"
+        },
+        json={
+            "status": status,
+            "statusiface": True
+        },
+        verify=VERIFY_SSL
+    )
+
+    print("STATUS:", response.status_code)
+    print("BODY:", response.text)
+
+    response.raise_for_status()
+
+    updated = get_pr(prnum)
+
+    return {
+        "success": True,
+        "prnum": prnum,
+        "status": updated["member"][0]["status"]
+    }
+
+    
 

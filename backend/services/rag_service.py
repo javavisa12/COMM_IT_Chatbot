@@ -1,9 +1,11 @@
 """Manage SQLite document storage, exact filters, and FTS5 retrieval."""
 
 import json
+import math
 import os
 import re
 import sqlite3
+from collections import Counter
 
 from backend import core
 
@@ -11,6 +13,8 @@ KNOWLEDGE_DB_PATH = os.path.join("knowledge", "knowledge.sqlite3")
 FULL_DATASET_ROW_LIMIT = 300
 SMALL_DOCUMENT_CHUNK_LIMIT = 20
 SMALL_DOCUMENT_CHARACTER_LIMIT = 20000
+CHUNK_SIZE = 1000
+CHUNK_OVERLAP = 180
 
 
 def _connect():
@@ -144,19 +148,26 @@ def _format_dataset_summaries(metadata_rows):
 
 
 def restore_persisted_session():
-    """Restore the most recently indexed context from SQLite."""
+    """Restore this session's most recently indexed files from SQLite.
+
+    Only contexts that belong to the current browser session are considered, so
+    one user never picks up files another user uploaded.
+    """
 
     if core.SESSION_FILES:
         return
 
+    session = core.current_session()
     connection = _connect()
     rows = connection.execute(
         """
         SELECT context_id, filename, MAX(rowid) AS last_indexed
         FROM knowledge_documents
+        WHERE substr(context_id, 1, ?) = ?
         GROUP BY context_id, filename
         ORDER BY last_indexed DESC
-        """
+        """,
+        (len(session.key) + 1, session.key + ":"),
     ).fetchall()
     connection.close()
     if not rows:
@@ -169,9 +180,9 @@ def restore_persisted_session():
         if row["context_id"] == context_id
     })
     existing_files = [
-        os.path.join(core.UPLOAD_DIR, filename)
+        os.path.join(session.upload_dir, filename)
         for filename in filenames
-        if os.path.exists(os.path.join(core.UPLOAD_DIR, filename))
+        if os.path.exists(os.path.join(session.upload_dir, filename))
     ]
 
     if existing_files:
@@ -186,8 +197,22 @@ def restore_persisted_session():
         )
 
 
+def clear_session_knowledge(session_key):
+    """Delete the indexed documents of one browser session only."""
+
+    prefix = session_key + ":"
+    connection = _connect()
+    ids = "SELECT id FROM knowledge_documents WHERE substr(context_id, 1, ?) = ?"
+    params = (len(prefix), prefix)
+    connection.execute(f"DELETE FROM knowledge_fts WHERE document_row_id IN ({ids})", params)
+    connection.execute(f"DELETE FROM knowledge_attributes WHERE document_row_id IN ({ids})", params)
+    connection.execute("DELETE FROM knowledge_documents WHERE substr(context_id, 1, ?) = ?", params)
+    connection.commit()
+    connection.close()
+
+
 def clear_collection():
-    """Delete all indexed documents, attributes, and FTS entries."""
+    """Delete ALL indexed documents of every session (admin use only)."""
 
     connection = _connect()
     connection.execute("DELETE FROM knowledge_fts")
@@ -195,6 +220,83 @@ def clear_collection():
     connection.execute("DELETE FROM knowledge_documents")
     connection.commit()
     connection.close()
+
+
+def _chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP):
+    """Split text along paragraph/sentence boundaries with overlap."""
+
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= chunk_size:
+        return [cleaned]
+
+    chunks = []
+    start = 0
+    total_len = len(cleaned)
+
+    while start < total_len:
+        end = min(start + chunk_size, total_len)
+        if end < total_len:
+            window = cleaned[start:end]
+            split_at = max(
+                window.rfind("\n\n"),
+                window.rfind("\n"),
+                window.rfind(". "),
+                window.rfind(" "),
+            )
+            if split_at > chunk_size // 2:
+                end = start + split_at + 1
+
+        chunk = cleaned[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= total_len:
+            break
+        next_start = max(start + 1, end - overlap)
+        start = next_start
+
+    return chunks
+
+
+def _ngram_vector(text: str) -> Counter:
+    """Build a hybrid word + character-trigram frequency vector for fallback ranking."""
+
+    normalized = re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+    if not normalized:
+        return Counter()
+    vec = Counter(re.findall(r"[a-z0-9]+", normalized))
+    padded = f" {normalized} "
+    for i in range(max(0, len(padded) - 2)):
+        vec[f"~{padded[i:i+3]}"] += 0.35
+    return vec
+
+
+def _cosine_similarity(vec_a: Counter, vec_b: Counter) -> float:
+    if not vec_a or not vec_b:
+        return 0.0
+    common = set(vec_a) & set(vec_b)
+    if not common:
+        return 0.0
+    dot = sum(vec_a[k] * vec_b[k] for k in common)
+    norm_a = math.sqrt(sum(v * v for v in vec_a.values()))
+    norm_b = math.sqrt(sum(v * v for v in vec_b.values()))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _rank_records_by_similarity(query: str, rows, limit: int):
+    query_vec = _ngram_vector(query)
+    if not query_vec:
+        return []
+    scored = []
+    for row in rows:
+        score = _cosine_similarity(query_vec, _ngram_vector(row["content"]))
+        if score > 0.05:
+            scored.append((score, row))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [row for _, row in scored[:limit]]
 
 
 def index_file(
@@ -210,10 +312,7 @@ def index_file(
     if not text or not text.strip():
         return
 
-    chunks = documents if documents is not None else [
-        text[index:index + 1000]
-        for index in range(0, len(text), 1000)
-    ]
+    chunks = documents if documents is not None else _chunk_text(text)
 
     if not chunks:
         return
@@ -221,10 +320,19 @@ def index_file(
     file_type = os.path.splitext(filename)[1].lower().lstrip(".") or "unknown"
     is_row_index = documents is not None
     connection = _connect()
-    existing_ids = connection.execute(
-        "SELECT id FROM knowledge_documents WHERE filename = ?",
-        (filename,)
-    ).fetchall()
+    # Replace earlier copies of this file from the same browser session only;
+    # another user's file with the same name must survive.
+    if ":" in context_id:
+        owner = context_id.split(":", 1)[0] + ":"
+        existing_ids = connection.execute(
+            "SELECT id FROM knowledge_documents WHERE filename = ? AND substr(context_id, 1, ?) = ?",
+            (filename, len(owner), owner)
+        ).fetchall()
+    else:
+        existing_ids = connection.execute(
+            "SELECT id FROM knowledge_documents WHERE filename = ? AND context_id = ?",
+            (filename, context_id)
+        ).fetchall()
     existing_ids = [row["id"] for row in existing_ids]
     if existing_ids:
         placeholders = ",".join("?" for _ in existing_ids)
@@ -409,7 +517,7 @@ def search_context(query, limit=5):
             return dataset_summary
 
         fts_query = " OR ".join(f'"{token.replace(chr(34), chr(34) * 2)}"' for token in query_tokens)
-        selected_records = connection.execute(
+        fts_records = connection.execute(
             f"""
             SELECT d.* FROM knowledge_fts AS f
             JOIN knowledge_documents AS d ON d.id = f.document_row_id
@@ -419,6 +527,18 @@ def search_context(query, limit=5):
             """,
             [fts_query, *session_params, limit]
         ).fetchall()
+
+        if len(fts_records) < limit and records:
+            seen_ids = {row["id"] for row in fts_records}
+            remaining = [row for row in records if row["id"] not in seen_ids]
+            semantic_hits = _rank_records_by_similarity(
+                query,
+                remaining,
+                limit - len(fts_records),
+            )
+            selected_records = list(fts_records) + semantic_hits
+        else:
+            selected_records = fts_records
 
     print(
         "SQLITE RETRIEVED SOURCES:",

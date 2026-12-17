@@ -1,0 +1,17 @@
+# Never bake secrets or local state into the image.
+.env
+.git
+.venv
+venv
+models
+__pycache__
+*.pyc
+.gradio
+.vscode
+chats
+uploads
+data
+vector_db
+audit.log
+tests
+image

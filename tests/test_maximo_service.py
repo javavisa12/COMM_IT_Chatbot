@@ -3,6 +3,8 @@ from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import Mock, patch
 
+import maximo_service
+
 from maximo_service import (
     BASE_URL,
     MAXIMO_OBJECTS,
@@ -127,7 +129,8 @@ class MaximoServiceTests(unittest.TestCase):
         self.assertEqual(kwargs["params"], {
             "lean": "1",
             "oslc.pageSize": 1,
-            "oslc.select": "*",
+            # Only the fields the chat shows, not every field ("*").
+            "oslc.select": maximo_service.DEFAULT_SELECTS["MXAPIWO"],
             "oslc.where": 'wonum="1001"'
         })
         self.assertEqual(kwargs["timeout"], 30)
@@ -163,7 +166,8 @@ class MaximoServiceTests(unittest.TestCase):
         self.assertEqual(kwargs["params"], {
             "lean": "1",
             "oslc.pageSize": 1,
-            "oslc.select": "*",
+            # Only the fields the chat shows, not every field ("*").
+            "oslc.select": maximo_service.DEFAULT_SELECTS["MXAPIASSET"],
             "oslc.where": 'assetnum="11340"'
         })
 

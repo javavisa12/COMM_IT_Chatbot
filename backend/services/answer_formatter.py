@@ -22,7 +22,7 @@ returned unchanged.
 import re
 import unicodedata
 
-__all__ = ["format_answer", "format_answer_stream"]
+__all__ = ["format_answer", "format_answer_stream", "markdown_table"]
 
 # Cells longer than this are not padded to (a single long description would
 # otherwise stretch every row of the raw text).
@@ -43,6 +43,12 @@ _COLON_HEADING = re.compile(r"^[^:|]{1,80}:$")
 _BOLD_LINE = re.compile(r"^\*\*[^*].*\*\*$")
 _BY_PHRASE = re.compile(r"\bby\s+(?P<field>[A-Za-z][A-Za-z ]{0,30}?)\s*:?\**$", re.IGNORECASE)
 _PIPE_SPLIT = re.compile(r"\s+\|\s+")
+# Labels that name a record's identifier rather than a figure.
+_ID_LABEL = re.compile(
+    r"\b(?:number|num|no|id|asset|work\s+order|wo|po|pr|sr|pm|item|"
+    r"location|site|contract|vendor|ticket|tool)\b\.?$",
+    re.IGNORECASE,
+)
 
 
 # --------------------------------------------------------------------------
@@ -96,6 +102,24 @@ def _render_table(header, rows, aligns=None):
     out = [line(header), "| " + " | ".join(divider(i) for i in range(columns)) + " |"]
     out.extend(line(row) for row in rows)
     return out
+
+
+def markdown_table(headers, rows, right_align=(), empty="—"):
+    """Build an aligned Markdown table string for answers.
+
+    headers: column titles. rows: iterables of cell values (None / "" become
+    ``empty``). right_align: column indexes to right-align (numbers).
+    """
+    header = [_cell(h) for h in headers]
+    body = []
+    for row in rows:
+        cells = []
+        for value in row:
+            text = _cell(value)
+            cells.append(text if text and text != "None" else empty)
+        body.append(cells)
+    aligns = ["right" if i in right_align else "left" for i in range(len(header))]
+    return "\n".join(_render_table(header, body, aligns))
 
 
 def _split_table_row(line):
@@ -284,6 +308,16 @@ def _render_records(groups):
             if len(label.split()) <= 4:
                 return [f"**{label}:** {value}"]
             return [f"{label}: {value}"]
+        # A list of figures ("Assets: 5,441", "Active PMs: 162", ...) gets a
+        # real header; promoting the first figure to the header row looks
+        # broken in the UI. Records that start with an ID label
+        # ("Work Order: 1001") keep the title-row layout below.
+        if (
+            all(_NUMBER.match(value.strip()) for _, value in pairs)
+            and not _ID_LABEL.search(pairs[0][0])
+        ):
+            rows = [[_cell(label), _cell(value)] for label, value in pairs]
+            return _render_table(["Metric", "Count"], rows, ["left", "right"])
         header = [_cell(pairs[0][0]), _cell(pairs[0][1])]
         rows = [[_cell(label), _cell(value)] for label, value in pairs[1:]]
         return _render_table(header, rows)

@@ -2,7 +2,7 @@ import asyncio
 import httpx
 
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 
 MAXIMO_MCP_URL = (
@@ -21,9 +21,9 @@ async def main():
         verify=False
     )
 
-    async with streamablehttp_client(
+    async with streamable_http_client(
         MAXIMO_MCP_URL,
-        httpx_client=http_client
+        http_client=http_client
     ) as (
         read_stream,
         write_stream,

@@ -76,12 +76,24 @@ def _status_matches_question(status, question):
     )
 
 
+# Readable name used in answers ("2 approved records", not "2 APPR records").
+STATUS_DISPLAY_NAMES = {
+    "APPR": "approved",
+    "NAPPR": "not approved",
+    "REVISD": "revised",
+    "WAPPR": "waiting approval",
+    "WMATL": "waiting materials",
+    "WSCH": "waiting to be scheduled",
+    "INPRG": "in progress",
+}
+
+
 def _status_display_name(status, question):
 
     status_lower = status.strip().lower()
     for label, values in STATUS_ALIASES.items():
         if status_lower in values:
-            return label
+            return STATUS_DISPLAY_NAMES.get(label, label)
 
     return status
 
@@ -1505,16 +1517,69 @@ def build_spreadsheet_status_answer(question):
     return ""
 
 
+ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".txt", ".csv", ".xlsx", ".xls", ".xlsm"}
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "50")) * 1024 * 1024
+
+
+def sanitize_upload_filename(filename: str | None) -> str:
+    """Strip directory traversal components and normalize an uploaded filename."""
+
+    raw_name = os.path.basename((filename or "").replace("\\", "/")).strip()
+    cleaned = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "_", raw_name).strip(". ")
+    if not cleaned:
+        raise ValueError("Uploaded filename is empty or invalid.")
+    ext = os.path.splitext(cleaned)[1].lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported file type '{ext or 'none'}'. Allowed: {', '.join(sorted(ALLOWED_UPLOAD_EXTENSIONS))}"
+        )
+    return cleaned
+
+
 async def save_uploaded_file(file: UploadFile, replace_session: bool = True):
     """Save, extract, and index an uploaded file for the active chat session."""
 
+    try:
+        safe_filename = sanitize_upload_filename(file.filename)
+    except ValueError as error:
+        return {
+            "success": False,
+            "filename": file.filename or "",
+            "indexed": False,
+            "characters": 0,
+            "error": str(error),
+        }
+
+    # Each browser session uploads into its own folder, so two users with a
+    # file of the same name never overwrite each other.
+    upload_dir = core.current_session().upload_dir
+    os.makedirs(upload_dir, exist_ok=True)
     destination = os.path.join(
-        core.UPLOAD_DIR,
-        file.filename
+        upload_dir,
+        safe_filename
     )
 
+    written_bytes = 0
     with open(destination, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+        while True:
+            chunk = file.file.read(1024 * 1024)
+            if not chunk:
+                break
+            written_bytes += len(chunk)
+            if written_bytes > MAX_UPLOAD_BYTES:
+                buffer.close()
+                try:
+                    os.remove(destination)
+                except OSError:
+                    pass
+                return {
+                    "success": False,
+                    "filename": safe_filename,
+                    "indexed": False,
+                    "characters": 0,
+                    "error": f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit.",
+                }
+            buffer.write(chunk)
 
     text = load_file(destination)
     if not isinstance(text, str):
@@ -1523,11 +1588,11 @@ async def save_uploaded_file(file: UploadFile, replace_session: bool = True):
     if not text.strip():
         print(
             "WARNING: FILE WAS NOT INDEXED BECAUSE TEXT EXTRACTION FAILED:",
-            file.filename
+            safe_filename
         )
         return {
             "success": False,
-            "filename": file.filename,
+            "filename": safe_filename,
             "indexed": False,
             "characters": 0,
             "error": "No readable text was extracted from the file."
@@ -1541,7 +1606,7 @@ async def save_uploaded_file(file: UploadFile, replace_session: bool = True):
 
     normalized_records = _normalized_tabular_records(destination)
     index_file(
-        file.filename,
+        safe_filename,
         text,
         core.ACTIVE_CONTEXT_ID,
         documents=normalized_records[0] if normalized_records else None,
@@ -1549,11 +1614,11 @@ async def save_uploaded_file(file: UploadFile, replace_session: bool = True):
     )
 
     print("UPLOADED:", destination)
-    print("INDEXED:", file.filename)
+    print("INDEXED:", safe_filename)
 
     return {
         "success": bool(text.strip()),
-        "filename": file.filename,
+        "filename": safe_filename,
         "indexed": bool(text.strip()),
         "characters": len(text)
     }

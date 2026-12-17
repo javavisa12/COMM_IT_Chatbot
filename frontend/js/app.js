@@ -24,6 +24,8 @@ function ensureConversationId() {
 async function startNewChat() {
     currentMessages = [];
     currentConversationId = null;
+    activeHistoryFilename = null;
+    loadHistory();
 
     const chatWindow = document.getElementById("chat-window");
     if (chatWindow) {
@@ -34,7 +36,15 @@ async function startNewChat() {
                 </div>
                 <div class="ai-message">
                     <h3>Welcome to COMM_IT AI</h3>
-                    <p>Upload files or ask questions.</p>
+                    <p>Connected to Maximo MCP Server + custom overlay tools. Upload OEM manuals or ask Maximo questions:</p>
+                    <div class="quick-use-cases">
+                        <button type="button" class="use-case-chip" onclick="prefillPrompt('Report a fault: pump leaking oil at BEDFORD priority 2')">1. Help-desk Fault (SR)</button>
+                        <button type="button" class="use-case-chip" onclick="sendQuickMessage('Supervisor morning brief')">2. Morning Brief</button>
+                        <button type="button" class="use-case-chip" onclick="prefillPrompt('What was done on asset 11340 last time?')">3. Asset History</button>
+                        <button type="button" class="use-case-chip" onclick="sendQuickMessage('Storeroom check')">4. Storeroom Check</button>
+                        <button type="button" class="use-case-chip" onclick="prefillPrompt('Check asset 11340 against the uploaded manual')">5. Manuals + Maximo</button>
+                        <button type="button" class="use-case-chip" onclick="sendQuickMessage('Show maintenance dashboard')">6. Management Q&amp;A</button>
+                    </div>
                 </div>
                 <div class="message-time">
                     ${formatMessageTime()}
@@ -112,6 +122,13 @@ function normalizeAssistantLineBreaks(content) {
     return text;
 }
 
+function sanitizeHtmlFallback(html) {
+    return String(html || "")
+        .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
+        .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+        .replace(/javascript:/gi, "");
+}
+
 function renderAssistantContent(content) {
     const cleanContent = normalizeAssistantLineBreaks(
         removeSourceCitations(String(content ?? ""))
@@ -123,16 +140,134 @@ function renderAssistantContent(content) {
             gfm: true
         });
 
+        html = typeof DOMPurify !== "undefined"
+            ? DOMPurify.sanitize(html, { USE_PROFILES: { html: true } })
+            : sanitizeHtmlFallback(html);
+
+        // "Show N more" links under long tables become buttons (see loadMoreRows).
+        html = html.replace(
+            /<a\b[^>]*href="#more-([A-Za-z0-9_.-]+)"[^>]*>([^<]*)<\/a>/gi,
+            '<button type="button" class="load-more" data-more="$1">$2</button>'
+        );
+
+        // "#say-<text>" links are quick replies: a button that sends <text>.
+        html = html.replace(
+            /<a\b[^>]*href="#say-([^"]+)"[^>]*>([^<]*)<\/a>/gi,
+            (match, encoded, label) => {
+                let text;
+                try {
+                    text = decodeURIComponent(encoded);
+                } catch (error) {
+                    return label;
+                }
+                return `<button type="button" class="quick-say" data-say="${escapeHtml(text)}">${label}</button>`;
+            }
+        );
+
         html = html.replace(
             /<a\s+(?![^>]*\btarget=)/gi,
             '<a target="_blank" rel="noopener noreferrer" '
         );
+
+        // Wrap tables so wide ones scroll sideways without breaking layout.
+        html = html
+            .replace(/<table\b/gi, '<div class="table-scroll"><table')
+            .replace(/<\/table>/gi, "</table></div>");
 
         return html;
     }
 
     return escapeHtml(cleanContent).replace(/\n/g, "<br>");
 }
+
+/*
+ * "Show more" under long tables: fetch the next rows and append them to the
+ * table right above the button.
+ */
+function tableBeforeButton(button) {
+    let node = button.closest("p") || button;
+    while (node && (node = node.previousElementSibling)) {
+        if (node.matches(".table-scroll")) return node.querySelector("table");
+        if (node.matches("table")) return node;
+        const inner = node.querySelector?.(".table-scroll table, table");
+        if (inner) return inner;
+    }
+    return null;
+}
+
+async function loadMoreRows(button) {
+    if (button.disabled) return;
+    const table = tableBeforeButton(button);
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = "Loading…";
+
+    try {
+        const response = await fetch("/chat/more", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: button.dataset.more })
+        });
+
+        if (response.status === 410) {
+            button.textContent = "List expired – ask again";
+            button.classList.add("expired");
+            return;
+        }
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+        const body = table?.tBodies[0] || table?.createTBody();
+        const rightAlign = new Set(data.right_align || []);
+
+        if (body) {
+            for (const cells of data.rows || []) {
+                const row = document.createElement("tr");
+                cells.forEach((value, index) => {
+                    const cell = document.createElement("td");
+                    cell.textContent = value;
+                    if (rightAlign.has(index)) cell.style.textAlign = "right";
+                    row.appendChild(cell);
+                });
+                body.appendChild(row);
+            }
+        }
+
+        const paragraph = button.closest("p");
+        const note = paragraph?.querySelector("em");
+        if (note) {
+            note.textContent = `Showing ${data.shown.toLocaleString()} of ${data.total.toLocaleString()}.`;
+        }
+
+        if (data.next_token) {
+            button.dataset.more = data.next_token;
+            button.textContent = data.next_label;
+            button.disabled = false;
+        } else {
+            button.remove();
+        }
+    } catch (error) {
+        console.error("Show more failed:", error);
+        button.textContent = `${label} (failed – try again)`;
+        button.disabled = false;
+    }
+}
+
+document.addEventListener("click", (event) => {
+    const say = event.target.closest?.("button.quick-say");
+    if (say && say.dataset.say) {
+        event.preventDefault();
+        sendQuickMessage(say.dataset.say);
+        return;
+    }
+    const button = event.target.closest?.("button.load-more");
+    if (button) {
+        event.preventDefault();
+        loadMoreRows(button);
+    }
+});
 
 function triggerDownloadUrl(url) {
     if (!url) {
@@ -332,6 +467,7 @@ async function uploadFiles() {
 
     fileInput.value = "";
     renderSelectedFiles();
+    refreshKnowledgePanelIfOpen();
 
 }
 
@@ -560,6 +696,7 @@ async function sendMessage() {
                     stream: !result.done
                 }
             );
+            streamState.answer = answer;
 
             if (answer) {
                 updateAnswer();
@@ -581,13 +718,20 @@ async function sendMessage() {
         }
         pauseButton.hidden = true;
 
-        currentMessages.push({
-            role: "assistant",
-            content: removeSourceCitations(answer).startsWith("/download/")
-                ? "Download started. Check your browser's downloads."
-                : removeSourceCitations(answer),
-            timestamp: new Date().toISOString()
-        });
+        const cleanFinalAnswer = removeSourceCitations(answer);
+        if (cleanFinalAnswer.trim()) {
+            currentMessages.push({
+                role: "assistant",
+                content: cleanFinalAnswer.startsWith("/download/")
+                    ? "Download started. Check your browser's downloads."
+                    : cleanFinalAnswer,
+                timestamp: new Date().toISOString()
+            });
+
+            if (loadingElement && !streamState.paused) {
+                attachApprovalActions(loadingElement, cleanFinalAnswer);
+            }
+        }
 
         if (
             typeof hljs !==
@@ -600,7 +744,9 @@ async function sendMessage() {
 
         addCopyButtons();
 
-        await saveChat();
+        if (cleanFinalAnswer.trim()) {
+            await saveChat();
+        }
 
     }
     catch (error) {
@@ -616,6 +762,15 @@ async function sendMessage() {
                 if (body && body.textContent.trim() === "Thinking...") {
                     body.textContent = "Response paused.";
                 }
+            }
+
+            if (streamState.answer && streamState.answer.trim()) {
+                currentMessages.push({
+                    role: "assistant",
+                    content: removeSourceCitations(streamState.answer),
+                    timestamp: new Date().toISOString()
+                });
+                await saveChat();
             }
 
             chatWindow.scrollTop =
@@ -638,7 +793,7 @@ async function sendMessage() {
             <div class="message">
                 <div class="ai-message">
                     Error:
-                    ${error.message}
+                    ${escapeHtml(error.message || "Request failed")}
                 </div>
             </div>
         `;
@@ -715,17 +870,208 @@ async function saveChat() {
    LOAD HISTORY
 ===================================== */
 
+let activeHistoryFilename = null;
+
+function formatHistoryTimestamp(isoString) {
+    if (!isoString) {
+        return "";
+    }
+    const parsed = new Date(isoString);
+    if (Number.isNaN(parsed.getTime())) {
+        return "";
+    }
+    return parsed.toLocaleDateString([], {
+        month: "short",
+        day: "numeric"
+    });
+}
+
+function attachApprovalActions(messageRow, rawText) {
+    const text = String(rawText || "");
+    const legacyPrompt = /Approval required:/i.test(text) && /Reply YES to continue\./i.test(text);
+    const confirmPrompt = /Please confirm:/i.test(text) && /Reply \*{0,2}YES\*{0,2}/i.test(text);
+    if (!legacyPrompt && !confirmPrompt) {
+        return;
+    }
+    const aiMessage = messageRow.querySelector(".ai-message");
+    if (!aiMessage || aiMessage.querySelector(".approval-actions")) {
+        return;
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "approval-actions";
+
+    const approveBtn = document.createElement("button");
+    approveBtn.type = "button";
+    approveBtn.className = "approval-btn approve";
+    approveBtn.textContent = confirmPrompt ? "Yes, go ahead" : "Approve & Execute (YES)";
+    approveBtn.addEventListener("click", () => {
+        actions.remove();
+        sendQuickMessage("YES");
+    });
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "approval-btn cancel";
+    cancelBtn.textContent = confirmPrompt ? "Cancel" : "Dismiss";
+    cancelBtn.addEventListener("click", () => {
+        actions.remove();
+        if (confirmPrompt) {
+            sendQuickMessage("cancel");
+        }
+    });
+
+    actions.appendChild(approveBtn);
+    actions.appendChild(cancelBtn);
+    aiMessage.appendChild(actions);
+}
+
+function prefillPrompt(text) {
+    const messageBox = document.getElementById("message");
+    if (!messageBox) {
+        return;
+    }
+    messageBox.value = text;
+    messageBox.focus();
+}
+
+function sendQuickMessage(text) {
+    const messageBox = document.getElementById("message");
+    if (!messageBox || activeStreamState) {
+        return;
+    }
+    messageBox.value = text;
+    sendMessage();
+}
+
+async function refreshSystemHealth() {
+    const badge = document.getElementById("systemStatusBadge");
+    const mcpBadge = document.getElementById("mcpStatusBadge");
+    if (!badge) {
+        return;
+    }
+    try {
+        const [res, mcpRes] = await Promise.all([
+            fetch("/health?check_llm=true"),
+            fetch("/mcp/status").catch(() => null)
+        ]);
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        const maximoOk = Boolean(data.maximo_configured);
+        const llmOk = Boolean(data.llm_available);
+        badge.classList.remove("ok", "warn");
+        if (maximoOk && llmOk) {
+            badge.classList.add("ok");
+            badge.textContent = "Maximo + AI Ready";
+        } else if (maximoOk) {
+            badge.classList.add("warn");
+            badge.textContent = "Maximo Ready (AI Offline)";
+        } else {
+            badge.classList.add("warn");
+            badge.textContent = "Check Config";
+        }
+
+        if (mcpBadge && mcpRes && mcpRes.ok) {
+            const mcpData = await mcpRes.json();
+            mcpBadge.classList.remove("ok", "warn");
+            if (mcpData.provider === "gateway" && mcpData.gateway_tool_count) {
+                const ibmCount = (mcpData.remote_tools || []).length;
+                mcpBadge.classList.add(ibmCount ? "ok" : "warn");
+                mcpBadge.textContent = `MCP Gateway (${mcpData.gateway_tool_count} tools, ${ibmCount} IBM)`;
+                mcpBadge.title = ibmCount
+                    ? `Gateway proxies IBM Maximo MCP at ${mcpData.remote_url}`
+                    : "Gateway running; IBM Maximo MCP not reachable (custom tools still work)";
+            } else if (mcpData.remote_url && (mcpData.remote_tools || []).length > 0) {
+                mcpBadge.classList.add("ok");
+                mcpBadge.textContent = `Maximo MCP (${mcpData.remote_tools.length}) + Overlay`;
+                mcpBadge.title = `Remote: ${mcpData.remote_url} | Local mcp_server.py on hold: ${mcpData.local_mcp_on_hold}`;
+            } else {
+                mcpBadge.classList.add("warn");
+                mcpBadge.textContent = `MCP: ${mcpData.provider || "local"}`;
+            }
+        }
+    } catch {
+        badge.classList.remove("ok");
+        badge.classList.add("warn");
+        badge.textContent = "Backend Offline";
+        if (mcpBadge) {
+            mcpBadge.classList.remove("ok");
+            mcpBadge.classList.add("warn");
+            mcpBadge.textContent = "MCP Offline";
+        }
+    }
+}
+
+async function loadKnowledgePanel() {
+    const statsEl = document.getElementById("knowledge-stats");
+    const contextEl = document.getElementById("knowledge-context");
+    const recordsEl = document.getElementById("knowledge-records");
+    if (!statsEl || !contextEl || !recordsEl) {
+        return;
+    }
+
+    try {
+        const [statsRes, explorerRes] = await Promise.all([
+            fetch("/knowledge/stats"),
+            fetch("/knowledge/explorer")
+        ]);
+        const stats = await statsRes.json();
+        const explorer = await explorerRes.json();
+
+        statsEl.innerHTML = `
+            <div class="knowledge-stat"><strong>${Number(stats.files || 0)}</strong><span>Files</span></div>
+            <div class="knowledge-stat"><strong>${Number(stats.chunks || 0)}</strong><span>Chunks</span></div>
+            <div class="knowledge-stat"><strong>${Math.round(Number(stats.characters || 0) / 1000)}k</strong><span>Chars</span></div>
+        `;
+        contextEl.textContent = `Context: ${stats.context_id || "none"}`;
+
+        const records = Array.isArray(explorer.records) ? explorer.records : [];
+        if (records.length === 0) {
+            recordsEl.innerHTML = `<div class="knowledge-empty">No files indexed in the current session. Upload a PDF, CSV, or Excel file to inspect its chunks here.</div>`;
+            return;
+        }
+
+        recordsEl.innerHTML = "";
+        records.slice(0, 40).forEach(rec => {
+            const card = document.createElement("div");
+            card.className = "knowledge-record";
+            card.innerHTML = `
+                <div class="knowledge-record-title">
+                    <span title="${escapeHtml(rec.filename || "")}">${escapeHtml(rec.filename || "")}</span>
+                    <span>#${Number(rec.chunk_index || 0)}</span>
+                </div>
+                <div class="knowledge-record-meta">${escapeHtml(rec.file_type || "")} · ${Number(rec.characters || 0)} chars</div>
+                <div class="knowledge-record-preview">${escapeHtml(rec.preview || "")}</div>
+            `;
+            recordsEl.appendChild(card);
+        });
+    } catch (error) {
+        recordsEl.innerHTML = `<div class="knowledge-empty">Could not load knowledge stats: ${escapeHtml(error.message || "")}</div>`;
+    }
+}
+
+function refreshKnowledgePanelIfOpen() {
+    const panel = document.getElementById("knowledge-panel");
+    if (panel && !panel.hidden) {
+        loadKnowledgePanel();
+    }
+}
+
 async function loadHistory() {
 
     try {
 
-        const response =
-            await fetch(
-                "/history"
-            );
-
-        const chats =
-            await response.json();
+        let chats = [];
+        const detailsResponse = await fetch("/history/details");
+        if (detailsResponse.ok) {
+            chats = await detailsResponse.json();
+        } else {
+            const response = await fetch("/history");
+            const names = await response.json();
+            chats = names.map(name => ({ filename: name, title: name }));
+        }
 
         const container =
             document.getElementById(
@@ -738,25 +1084,44 @@ async function loadHistory() {
 
         container.innerHTML = "";
 
-        chats.forEach(chat => {
+        chats.forEach(entry => {
+
+            const filename = typeof entry === "string" ? entry : entry.filename;
+            const title = (typeof entry === "object" && entry.title) ? entry.title : filename;
+            const dateLabel = typeof entry === "object" ? formatHistoryTimestamp(entry.created_at) : "";
+            const msgCount = typeof entry === "object" && entry.message_count ? `${entry.message_count} msgs` : "";
+            const metaText = [dateLabel, msgCount].filter(Boolean).join(" · ");
 
             const row = document.createElement("div");
             row.className = "chat-row";
 
             const item = document.createElement("div");
-            item.className = "chat-item";
-            item.textContent = chat;
-            item.dataset.filename = chat;
-            item.addEventListener("click", () => loadChat(chat));
+            item.className = "chat-item" + (filename === activeHistoryFilename ? " active" : "");
+            item.dataset.filename = filename;
+            item.title = title;
+
+            const titleSpan = document.createElement("span");
+            titleSpan.className = "chat-item-title";
+            titleSpan.textContent = title;
+            item.appendChild(titleSpan);
+
+            if (metaText) {
+                const metaSpan = document.createElement("span");
+                metaSpan.className = "chat-item-meta";
+                metaSpan.textContent = metaText;
+                item.appendChild(metaSpan);
+            }
+
+            item.addEventListener("click", () => loadChat(filename));
 
             const deleteButton = document.createElement("button");
             deleteButton.type = "button";
             deleteButton.className = "delete-btn";
             deleteButton.textContent = "🗑";
-            deleteButton.setAttribute("aria-label", `Delete ${chat}`);
+            deleteButton.setAttribute("aria-label", `Delete ${title}`);
             deleteButton.addEventListener("click", (event) => {
                 event.stopPropagation();
-                deleteChat(chat);
+                deleteChat(filename);
             });
 
             row.appendChild(item);
@@ -786,13 +1151,22 @@ async function loadChat(
 
     try {
 
-        const response =
-            await fetch(
-                `/history/${encodeURIComponent(filename)}`
-            );
+        const [response, metaResponse] = await Promise.all([
+            fetch(`/history/${encodeURIComponent(filename)}`),
+            fetch(`/history/${encodeURIComponent(filename)}/meta`).catch(() => null)
+        ]);
 
         const messages =
             await response.json();
+
+        if (metaResponse && metaResponse.ok) {
+            const meta = await metaResponse.json();
+            currentConversationId = meta.conversation_id || createConversationId();
+        } else {
+            currentConversationId = createConversationId();
+        }
+        activeHistoryFilename = filename;
+        loadHistory();
 
         currentMessages =
             [...messages];
@@ -1001,6 +1375,77 @@ function escapeHtml(text) {
 }
 
 /* =====================================
+   LAUNCH FROM MAXIMO
+   A Maximo "Launch in Context" button opens this page as
+   /?mx=workorder&id=2006&site=BEDFORD and the record is looked up at once.
+   The URL only picks a record type and id: free text is never taken from it,
+   so a link cannot send "YES" or a change request on the user's behalf.
+===================================== */
+
+const MAXIMO_LAUNCH_QUESTIONS = {
+    workorder: (id, site) => `show work order ${id}${site ? ` at ${site}` : ""}`,
+    asset: (id, site) => `show asset ${id}${site ? ` at ${site}` : ""}`,
+    location: (id, site) => `show location ${id}${site ? ` at ${site}` : ""}`,
+    po: (id, site) => `show PO ${id}${site ? ` at ${site}` : ""}`,
+    pr: (id, site) => `show PR ${id}${site ? ` at ${site}` : ""}`,
+    sr: (id) => `show service request ${id}`
+};
+const MAXIMO_LAUNCH_VALUE = /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,29}$/;
+
+// One generic launch entry for every app (mx=auto): Maximo fills in only the
+// fields the current record has. Checked in this order because a work order
+// or service request also carries an asset and a location.
+const MAXIMO_AUTO_KEYS = [
+    ["wonum", "workorder"],
+    ["ticketid", "sr"],
+    ["ponum", "po"],
+    ["prnum", "pr"],
+    ["assetnum", "asset"],
+    ["location", "location"]
+];
+
+function launchValue(params, name) {
+    const value = (params.get(name) || "").trim();
+    // Empty, or left as "{wonum}" because the record has no such field.
+    if (!value || value.includes("{") || value.includes("}")) {
+        return "";
+    }
+    return value;
+}
+
+function maximoLaunchQuestion() {
+    const params = new URLSearchParams(window.location.search);
+    const mx = (params.get("mx") || "").toLowerCase();
+    let type = mx;
+    let id = launchValue(params, "id");
+    if (mx === "auto") {
+        const found = MAXIMO_AUTO_KEYS.find(([name]) => launchValue(params, name));
+        if (!found) {
+            return null;
+        }
+        type = found[1];
+        id = launchValue(params, found[0]);
+    }
+    const build = MAXIMO_LAUNCH_QUESTIONS[type];
+    const site = launchValue(params, "site");
+    if (!build || !MAXIMO_LAUNCH_VALUE.test(id) || (site && !MAXIMO_LAUNCH_VALUE.test(site))) {
+        return null;
+    }
+    return build(id.toUpperCase(), site.toUpperCase());
+}
+
+function runMaximoLaunch() {
+    const question = maximoLaunchQuestion();
+    if (window.location.search) {
+        // Drop the parameters so a page reload does not ask again.
+        history.replaceState(null, "", window.location.pathname);
+    }
+    if (question) {
+        sendQuickMessage(question);
+    }
+}
+
+/* =====================================
    STARTUP
 ===================================== */
 
@@ -1009,6 +1454,28 @@ document.addEventListener(
     () => {
 
         loadHistory();
+        refreshSystemHealth();
+
+        const knowledgePanel = document.getElementById("knowledge-panel");
+        document.getElementById("toggleKnowledgeButton")?.addEventListener("click", () => {
+            if (!knowledgePanel) {
+                return;
+            }
+            knowledgePanel.hidden = !knowledgePanel.hidden;
+            if (!knowledgePanel.hidden) {
+                loadKnowledgePanel();
+            }
+        });
+        document.getElementById("closeKnowledgeButton")?.addEventListener("click", () => {
+            if (knowledgePanel) {
+                knowledgePanel.hidden = true;
+            }
+        });
+        document.getElementById("refreshKnowledgeButton")?.addEventListener("click", loadKnowledgePanel);
+        document.getElementById("rebuildRagButton")?.addEventListener("click", async () => {
+            await fetch("/rebuild-rag", { method: "POST" });
+            loadKnowledgePanel();
+        });
 
         const messageBox =
             document.getElementById(
@@ -1045,6 +1512,8 @@ document.addEventListener(
             );
 
         }
+
+        runMaximoLaunch();
 
         console.log(
             "COMM_IT AI Ready"

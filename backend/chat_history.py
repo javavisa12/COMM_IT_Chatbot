@@ -115,6 +115,49 @@ def list_history():
     return [row["filename"] for row in rows]
 
 
+def list_history_details():
+    init_db()
+    connection = get_connection()
+    rows = connection.execute(
+        "SELECT filename, title, created_at, conversation_id, messages "
+        "FROM chat_history ORDER BY created_at DESC, filename DESC"
+    ).fetchall()
+    connection.close()
+    details = []
+    for row in rows:
+        try:
+            msgs = json.loads(row["messages"])
+            count = len(msgs) if isinstance(msgs, list) else 0
+        except (TypeError, ValueError):
+            count = 0
+        details.append({
+            "filename": row["filename"],
+            "title": row["title"],
+            "created_at": row["created_at"],
+            "conversation_id": row["conversation_id"],
+            "message_count": count,
+        })
+    return details
+
+
+def get_chat_metadata(filename):
+    init_db()
+    connection = get_connection()
+    row = connection.execute(
+        "SELECT filename, title, created_at, conversation_id FROM chat_history WHERE filename = ?",
+        (filename,),
+    ).fetchone()
+    connection.close()
+    if row is None:
+        return None
+    return {
+        "filename": row["filename"],
+        "title": row["title"],
+        "created_at": row["created_at"],
+        "conversation_id": row["conversation_id"],
+    }
+
+
 def load_chat(filename):
     init_db()
     connection = get_connection()
